@@ -148,11 +148,3 @@ async def test_lit_topic_follows_a_new_window_name_at_once(lights: MagicMock):
 def test_older_lights_file_still_loads(lights: MagicMock):
     topic_light.LIGHTS_FILE.write_text('{"5:42": "working", "bad": "working"}')
     assert topic_light._load() == {(5, 42): ("working", "", 2_000_000_000.0)}
-
-
-async def test_a_topic_created_lit_needs_no_rename(lights: MagicMock):
-    bot = AsyncMock()
-    topic_light.mark_lit(5, 42, "working", "🟢 vllm#713")
-    await topic_light.update_topic_light(bot, 5, 42, "vllm#713", "working")
-    bot.edit_forum_topic.assert_not_awaited()
-    assert topic_light._load()[(5, 42)][:2] == ("working", "🟢 vllm#713")

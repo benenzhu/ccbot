@@ -19,7 +19,10 @@ Key functions:
   - topic_name / strip_light: a display name with / without its light
   - forget_topic_light: the topic's name no longer carries a light
   - note_topic_name: the bot renamed a topic itself (it kept the light)
-  - mark_lit: the bot created a topic with a light in its name
+  - window_has_room: lights are optional traffic, they wait for room
+
+Subagent topics live in the subagent bot's chat; their lights are kept with
+them (subagent_topics.py), not here.
 """
 
 import json
@@ -147,18 +150,12 @@ def forget_topic_light(user_id: int, thread_id: int) -> None:
         _save()
 
 
-def _window_has_room(bot: Bot) -> bool:
+def window_has_room(bot: Bot) -> bool:
+    """True while bot's window keeps more than STATUS_RESERVE requests free."""
     limiter = getattr(bot, "rate_limiter", None)
     if isinstance(limiter, TelegramRateLimiter):
         return limiter.window.free() > STATUS_RESERVE
     return True
-
-
-def mark_lit(user_id: int, thread_id: int, state: str, name: str) -> None:
-    """The bot just created the topic with this name, lit for state."""
-    _pending.pop((user_id, thread_id), None)
-    _shown[(user_id, thread_id)] = (state, name, time.time())
-    _save()
 
 
 async def update_topic_light(
@@ -185,7 +182,7 @@ async def update_topic_light(
             return
         if now - pending[1] < LIGHT_DELAY[state]:
             return
-    if not _window_has_room(bot):
+    if not window_has_room(bot):
         return
 
     chat_id = session_manager.resolve_chat_id(user_id, thread_id)

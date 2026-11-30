@@ -1,7 +1,8 @@
 """Bot-wide Telegram rate limit: sliding windows, and a hard stop on flood control.
 
-Every topic lives in one private chat, so one bot-wide limit is the per-chat
-limit. TelegramRateLimiter replaces python-telegram-bot's AIORateLimiter on the
+Every topic of a bot lives in one private chat, so one bot-wide limit is the
+per-chat limit. Each bot (main, subagent) has a limiter of its own: Telegram
+counts per bot. TelegramRateLimiter replaces python-telegram-bot's AIORateLimiter on the
 Application (BaseRateLimiter is the library's plug-in point): every Bot API
 request that targets a chat — sends, edits, deletes, topic calls — waits for a
 slot in the window, then goes out and is logged (request_log).
@@ -92,8 +93,11 @@ class SlidingWindow:
 class TelegramRateLimiter(BaseRateLimiter[None]):
     """Sliding-window limiter that logs every request and stops ccbot on a 429."""
 
-    def __init__(self, limits: tuple[tuple[int, float], ...] = WINDOW_LIMITS) -> None:
+    def __init__(
+        self, limits: tuple[tuple[int, float], ...] = WINDOW_LIMITS, name: str = ""
+    ) -> None:
         self.window = SlidingWindow(*limits)
+        self.name = name  # which bot, in log lines; "" for the main bot
         self.on_flood: Callable[[], None] | None = None
         self.flood_message: str | None = None
         self._ban: timedelta | None = None
@@ -115,8 +119,9 @@ class TelegramRateLimiter(BaseRateLimiter[None]):
         self._ban = error._retry_after  # timedelta; .retry_after warns
         seconds = self._ban.total_seconds()
         lifted = time.strftime("%H:%M:%S", time.localtime(time.time() + seconds))
+        bot = f"the {self.name} bot's " if self.name else ""
         self.flood_message = (
-            f"Telegram flood control on {endpoint}: banned for "
+            f"Telegram flood control on {bot}{endpoint}: banned for "
             f"{seconds:.0f}s (until {lifted}). The rate limit "
             f"({self.window.describe()}) let too much through — ccbot stopped; "
             "restart once the ban is over"
@@ -155,4 +160,12 @@ class TelegramRateLimiter(BaseRateLimiter[None]):
             raise
         finally:
             done = time.monotonic()
-            log_request(endpoint, data, result, started - queued, done - started, error)
+            log_request(
+                endpoint,
+                data,
+                result,
+                started - queued,
+                done - started,
+                error,
+                bot=self.name,
+            )

@@ -16,13 +16,14 @@ ccbot hook --install                  # Auto-install Claude Code SessionStart ho
 
 ## Core Design Constraints
 
-- **1 Topic = 1 Window = 1 Session** — all internal routing keyed by tmux window ID (`@0`, `@12`), not window name. Window names kept as display names. Same directory can have multiple windows. Exception: each subagent gets a read-only topic with no window (`handlers/subagent_topics.py`).
+- **1 Topic = 1 Window = 1 Session** — all internal routing keyed by tmux window ID (`@0`, `@12`), not window name. Window names kept as display names. Same directory can have multiple windows. Exception: each subagent gets a read-only topic with no window, in a second bot's chat (`handlers/subagent_topics.py`).
 - **Topic-only** — no backward-compat for non-topic mode. No `active_sessions`, no `/list`, no General topic routing.
 - **No message truncation** at parse layer — splitting only at send layer (`split_message`, 4096 char limit).
 - **MarkdownV2 only** — use `safe_reply`/`safe_edit`/`safe_send` helpers (auto fallback to plain text). Internal queue/UI code calls bot API directly with its own fallback.
 - **Hook-based session tracking** — `SessionStart` hook writes `session_map.json`; monitor polls it to detect session changes.
-- **Message queue per user** — FIFO ordering, message merging (3800 char limit), tool_use/tool_result pairing.
-- **Rate limiting** — our own `TelegramRateLimiter` (`rate_limit.py`) on the Application: at most 15 requests in any 30s and 20 in any 60s bot-wide (sliding windows), because all topics share one private chat. 15/30s alone, run flat out for 4 minutes, got a 429: Telegram allows bursts, but only ~20 a minute sustained. A Telegram 429 stops ccbot instead of being retried — it means the window is wrong. On restart, the window starts filled to avoid a burst against Telegram's server-side counter.
+- **Message queue per user and bot** — FIFO ordering, message merging (3800 char limit), tool_use/tool_result pairing.
+- **Two bots** — `TELEGRAM_BOT_TOKEN` (the sessions' topics) and `TELEGRAM_SUBAGENT_BOT_TOKEN` (subagent topics, a second Application started in `post_init`); ccbot refuses to start without both, or if the subagent bot can't reach a user. State shared by both is keyed by bot as well: both private chats have the user's id as chat_id, and topic ids may coincide.
+- **Rate limiting** — our own `TelegramRateLimiter` (`rate_limit.py`) on each Application: at most 15 requests in any 30s and 20 in any 60s per bot (sliding windows), because all of a bot's topics share one private chat. 15/30s alone, run flat out for 4 minutes, got a 429: Telegram allows bursts, but only ~20 a minute sustained. A Telegram 429 stops ccbot instead of being retried — it means the window is wrong. On restart, the window starts filled to avoid a burst against Telegram's server-side counter.
 
 ## Code Conventions
 

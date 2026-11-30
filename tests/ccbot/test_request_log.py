@@ -6,12 +6,14 @@ Requests go through TelegramRateLimiter, which logs each one when it finishes.
 import json
 import logging
 import time
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from telegram.error import BadRequest
+from telegram.error import BadRequest, TimedOut
+from telegram.request import HTTPXRequest
 
 from ccbot.rate_limit import TelegramRateLimiter
-from ccbot.request_log import request_purpose
+from ccbot.request_log import PollLogRequest, request_purpose
 
 
 def _limiter() -> TelegramRateLimiter:
@@ -77,3 +79,49 @@ async def test_logs_lag_since_the_source_was_read(caplog: pytest.LogCaptureFixtu
     lag = float(text_line.split("lag=")[1].split()[0])
     assert 12.5 <= lag < 14
     assert "lag=" not in status_line
+
+
+async def test_the_subagent_bots_requests_are_marked(caplog: pytest.LogCaptureFixture):
+    async def send(*_args, **_kwargs):
+        return {"message_id": 5}
+
+    data = {"chat_id": 777, "message_thread_id": 42, "text": "x"}
+    with caplog.at_level(logging.INFO, logger="ccbot.request_log"):
+        await TelegramRateLimiter(name="subagent").process_request(
+            send, (), {}, "sendMessage", data, None
+        )
+
+    line = caplog.records[-1].getMessage()
+    assert line.startswith("api sendMessage purpose=- bot=subagent chat=777 ")
+
+
+async def test_each_poll_logs_the_offset_and_the_updates_it_got(
+    caplog: pytest.LogCaptureFixture,
+):
+    payload = b'{"ok":true,"result":[{"update_id":297},{"update_id":298}]}'
+    request = PollLogRequest(connection_pool_size=1)
+    asked = MagicMock(parameters={"offset": 297, "timeout": 10})
+    with (
+        patch.object(
+            HTTPXRequest, "do_request", AsyncMock(return_value=(200, payload))
+        ),
+        caplog.at_level(logging.INFO, logger="ccbot.request_log"),
+    ):
+        assert await request.do_request("url", "POST", asked) == (200, payload)
+
+    line = caplog.records[-1].getMessage()
+    assert line.startswith("poll getUpdates offset=297 timeout=10 got=2 ids=297-298 ")
+
+
+async def test_a_failed_poll_is_logged_and_reraised(caplog: pytest.LogCaptureFixture):
+    request = PollLogRequest(connection_pool_size=1)
+    with (
+        patch.object(HTTPXRequest, "do_request", AsyncMock(side_effect=TimedOut())),
+        caplog.at_level(logging.INFO, logger="ccbot.request_log"),
+        pytest.raises(TimedOut),
+    ):
+        await request.do_request("url", "POST", None)
+
+    line = caplog.records[-1].getMessage()
+    assert line.startswith("poll getUpdates offset=- timeout=- took=")
+    assert 'error="Timed out"' in line

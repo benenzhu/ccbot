@@ -472,7 +472,7 @@ def follow(
 
 def main() -> int:
     default_log = (
-        Path(os.environ.get("CCBOT_DIR", Path.home() / ".ccbot")) / "ccbot.log"
+        Path(os.environ.get("CCBOT_DIR", Path.home() / ".ccbot")) / "logs" / "ccbot.log"
     )
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--log", type=Path, default=default_log, help="log file")

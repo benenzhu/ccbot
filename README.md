@@ -63,12 +63,14 @@ uv sync
 
 ## Configuration
 
-**1. Create a Telegram bot and enable Threaded Mode:**
+**1. Create two Telegram bots and enable Threaded Mode on both:**
 
 1. Chat with [@BotFather](https://t.me/BotFather) to create a new bot and get your bot token
 2. Open @BotFather's profile page, tap **Open App** to launch the mini app
 3. Select your bot, then go to **Settings** > **Bot Settings**
 4. Enable **Threaded Mode**
+5. Repeat for a second bot: its chat shows the subagents' topics, so they don't crowd the sessions' topics
+6. Send `/start` to both bots (a bot can't open a chat by itself)
 
 **2. Configure environment variables:**
 
@@ -76,6 +78,7 @@ Create `~/.ccbot/.env`:
 
 ```ini
 TELEGRAM_BOT_TOKEN=your_bot_token_here
+TELEGRAM_SUBAGENT_BOT_TOKEN=second_bot_token_here
 ALLOWED_USERS=your_telegram_user_id
 ```
 
@@ -84,6 +87,7 @@ ALLOWED_USERS=your_telegram_user_id
 | Variable             | Description                       |
 | -------------------- | --------------------------------- |
 | `TELEGRAM_BOT_TOKEN` | Bot token from @BotFather         |
+| `TELEGRAM_SUBAGENT_BOT_TOKEN` | A second bot's token: the subagent topics go to its chat |
 | `ALLOWED_USERS`      | Comma-separated Telegram user IDs |
 
 **Optional:**

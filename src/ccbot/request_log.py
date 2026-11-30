@@ -5,13 +5,19 @@ rate limit (rate_limit.py); this log shows where the quota goes.
 
 Key components:
   - log_request: called by the rate limiter once a request finishes; logs the
-    method, chat, topic, message id, the time spent waiting for a rate-limit
+    method, the bot (bot=subagent; absent for the main bot), chat, topic,
+    message id, the time spent waiting for a rate-limit
     slot, the time Telegram took, and a preview of the text. Requests
     carrying Claude output also log lag: seconds from the bot reading the
     entry from the JSONL to Telegram accepting the request — the bot's own
     delay (queue, rate limit, sending), not Claude's: Claude Code can write
     an entry well after its timestamp (a thinking block waits for the tool
-    call after it). getUpdates bypasses the rate limiter, unlogged.
+    call after it).
+  - PollLogRequest: getUpdates bypasses the rate limiter, so its own HTTP
+    request logs each poll ("poll getUpdates ...": the offset asked for, how
+    long Telegram held the long poll, the update ids it returned). With the
+    update log in bot.py this tells a late delivery by Telegram from ccbot
+    not polling. The "poll" prefix keeps these out of api_log.py's report.
   - request_purpose: context manager labelling the requests made inside it
     (e.g. "status", "tool_use") and when the bot read their source; the
     queue worker sets it per task.
@@ -26,6 +32,8 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
+
+from telegram.request import BaseRequest, HTTPXRequest, RequestData
 
 logger = logging.getLogger(__name__)
 
@@ -71,8 +79,11 @@ def _format_line(
     wait: float,
     took: float,
     error: BaseException | None,
+    bot: str = "",
 ) -> str:
     fields = [f"api {endpoint}", f"purpose={_purpose.get()}"]
+    if bot:
+        fields.append(f"bot={bot}")
     fields.append(f"chat={data.get('chat_id', '-')}")
     fields.append(f"thread={data.get('message_thread_id', '-')}")
     msg_id = data.get("message_id")
@@ -102,6 +113,68 @@ def log_request(
     wait: float,
     took: float,
     error: BaseException | None,
+    bot: str = "",
 ) -> None:
-    """Log one finished request (wait: for a rate-limit slot; took: Telegram)."""
-    logger.info(_format_line(endpoint, data, result, wait, took, error))
+    """Log one finished request (wait: for a rate-limit slot; took: Telegram).
+
+    bot names the bot that sent it; "" for the main bot.
+    """
+    logger.info(_format_line(endpoint, data, result, wait, took, error, bot))
+
+
+def _format_poll(
+    params: dict[str, Any],
+    took: float,
+    payload: bytes | None = None,
+    error: BaseException | None = None,
+) -> str:
+    fields = [
+        "poll getUpdates",
+        f"offset={params.get('offset', '-')}",
+        f"timeout={params.get('timeout', '-')}",
+    ]
+    if payload is not None:
+        try:
+            ids = [update["update_id"] for update in json.loads(payload)["result"]]
+        except (ValueError, KeyError, TypeError):
+            fields.append("got=?")
+        else:
+            fields.append(f"got={len(ids)}")
+            if ids:
+                fields.append(f"ids={ids[0]}-{ids[-1]}")
+    fields.append(f"took={took:.2f}")
+    if error is not None:
+        fields.append(f"error={json.dumps(str(error) or type(error).__name__)}")
+    return " ".join(fields)
+
+
+class PollLogRequest(HTTPXRequest):
+    """The getUpdates HTTP request, logging each poll when it returns."""
+
+    async def do_request(
+        self,
+        url: str,
+        method: str,
+        request_data: RequestData | None = None,
+        read_timeout: Any = BaseRequest.DEFAULT_NONE,
+        write_timeout: Any = BaseRequest.DEFAULT_NONE,
+        connect_timeout: Any = BaseRequest.DEFAULT_NONE,
+        pool_timeout: Any = BaseRequest.DEFAULT_NONE,
+    ) -> tuple[int, bytes]:
+        params = request_data.parameters if request_data else {}
+        started = time.monotonic()
+        try:
+            code, payload = await super().do_request(
+                url,
+                method,
+                request_data,
+                read_timeout,
+                write_timeout,
+                connect_timeout,
+                pool_timeout,
+            )
+        except BaseException as e:
+            logger.info(_format_poll(params, time.monotonic() - started, error=e))
+            raise
+        logger.info(_format_poll(params, time.monotonic() - started, payload))
+        return code, payload

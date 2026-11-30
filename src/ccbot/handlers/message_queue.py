@@ -1,7 +1,9 @@
 """Per-user message queue management for ordered message delivery.
 
 Provides a queue-based message processing system that ensures:
-  - Messages are sent in receive order (FIFO)
+  - Messages are sent in receive order (FIFO), per bot: each bot's traffic to
+    a user has a queue and worker of its own, so the subagent bot waiting for
+    its rate limit never holds up the main bot
   - Status messages always follow content messages
   - Consecutive content messages can be merged for efficiency
   - Thread-aware sending: each MessageTask carries an optional thread_id
@@ -13,7 +15,7 @@ Provides a queue-based message processing system that ensures:
     which lets the monitor's persisted offset move past the message.
 
 Rate limiting: TelegramRateLimiter (rate_limit.py) holds every request to a
-bot-wide sliding window. On top of it this module paces each chat (_pace /
+bot-wide sliding window. On top of it this module paces each bot's chat (_pace /
 _try_pace: about one message a second after a short burst), so a full window
 doesn't go out in one go: content waits for a send slot. Status is optional
 traffic: it goes out only while the window keeps STATUS_RESERVE requests free
@@ -29,7 +31,8 @@ is not sent and edited — the result goes out once, in the tool_use's place.
 While the bot-wide window is short of room (_window_busy), a topic's queued
 tool calls go out together, up to TOOL_BATCH_MAX in one message, their output
 cut to fit (_batch_queued_tool_calls). Tasks for a topic that turned out
-deleted are dropped.
+deleted are dropped. Subagent topics (window id AGENT_WINDOW_PREFIX…) belong
+to the subagent bot and never show status.
 
 Key components:
   - MessageTask: Dataclass representing a queued message task (with thread_id)
@@ -113,10 +116,17 @@ class MessageTask:
     upload_failures: int = 0
 
 
-# Per-user message queues and worker tasks
-_message_queues: dict[int, asyncio.Queue[MessageTask]] = {}
-_queue_workers: dict[int, asyncio.Task[None]] = {}
-_queue_locks: dict[int, asyncio.Lock] = {}  # Protect drain/refill operations
+# Queue tasks for a subagent's topic carry this pseudo window id + agent id
+AGENT_WINDOW_PREFIX = "agent:"
+
+# A queue per lane, (bot id, user_id): each bot's messages to a user wait only
+# for that bot's rate limit
+Lane = tuple[int, int]
+
+# Per-lane message queues and worker tasks
+_message_queues: dict[Lane, asyncio.Queue[MessageTask]] = {}
+_queue_workers: dict[Lane, asyncio.Task[None]] = {}
+_queue_locks: dict[Lane, asyncio.Lock] = {}  # Protect drain/refill operations
 
 # Map (tool_use_id, user_id, thread_id_or_0) -> telegram message_id
 # for editing tool_use messages with results
@@ -129,8 +139,8 @@ _status_msg_info: dict[tuple[int, int], tuple[int, str, str]] = {}
 # no status for them until Claude goes idle or the user writes again
 _turn_has_output: set[tuple[int, int]] = set()
 
-# Flood control: user_id -> monotonic time when ban expires
-_flood_until: dict[int, float] = {}
+# Flood control: lane -> monotonic time when ban expires
+_flood_until: dict[Lane, float] = {}
 
 # Longest RetryAfter that is simply slept through. A longer ban also pauses
 # status traffic (_flood_until) while the content task waits it out.
@@ -145,8 +155,9 @@ RETRY_BACKOFF_MAX = 60.0
 CHAT_SEND_INTERVAL = 1.0  # sustained seconds per message to one chat
 CHAT_SEND_BURST = 3  # messages that may go out back to back
 
-# chat_id -> monotonic time the next non-burst send is due
-_chat_next_send: dict[int, float] = {}
+# (bot id, chat_id) -> monotonic time the next non-burst send is due. Both
+# bots' chats with a user have the user's id as chat_id; they are two chats.
+_chat_next_send: dict[tuple[int, int], float] = {}
 
 # Uploads (images, table PNGs, voice) get a bounded number of attempts: a
 # payload that always times out would otherwise block the queue forever, and
@@ -154,31 +165,32 @@ _chat_next_send: dict[int, float] = {}
 UPLOAD_MAX_ATTEMPTS = 5
 
 
-def _reserve_send_slot(chat_id: int, *, wait: bool) -> float | None:
-    """Book the next send slot for a chat.
+def _reserve_send_slot(bot: Bot, chat_id: int, *, wait: bool) -> float | None:
+    """Book the next send slot for bot's chat.
 
     Returns how long to sleep before sending. With wait=False, returns None
     (booking nothing) when a slot isn't free right now.
     """
+    key = (bot.id, chat_id)
     now = time.monotonic()
-    due = max(_chat_next_send.get(chat_id, 0.0), now)
+    due = max(_chat_next_send.get(key, 0.0), now)
     delay = due - now - (CHAT_SEND_BURST - 1) * CHAT_SEND_INTERVAL
     if delay > 0 and not wait:
         return None
-    _chat_next_send[chat_id] = due + CHAT_SEND_INTERVAL
+    _chat_next_send[key] = due + CHAT_SEND_INTERVAL
     return max(delay, 0.0)
 
 
-async def _pace(chat_id: int) -> None:
+async def _pace(bot: Bot, chat_id: int) -> None:
     """Wait for this chat's next send slot (content, tables, images, voice)."""
-    delay = _reserve_send_slot(chat_id, wait=True)
+    delay = _reserve_send_slot(bot, chat_id, wait=True)
     if delay:
         await asyncio.sleep(delay)
 
 
-def _try_pace(chat_id: int) -> bool:
+def _try_pace(bot: Bot, chat_id: int) -> bool:
     """Take a send slot only if one is free now (status: skip, never wait)."""
-    return _reserve_send_slot(chat_id, wait=False) is not None
+    return _reserve_send_slot(bot, chat_id, wait=False) is not None
 
 
 # The "(12s · ↓ 1.2k tokens · thinking with high effort)" tail of a status line
@@ -216,7 +228,7 @@ def _status_slot_free(bot: Bot, chat_id: int) -> bool:
     """
     if _window_busy(bot):
         return False
-    return _try_pace(chat_id)
+    return _try_pace(bot, chat_id)
 
 
 def _status_shown(skey: tuple[int, int], window_id: str) -> bool:
@@ -232,21 +244,25 @@ def _remember_status(
     _status_msg_info[skey] = (msg_id, window_id, text)
 
 
-def get_message_queue(user_id: int) -> asyncio.Queue[MessageTask] | None:
-    """Get the message queue for a user (if exists)."""
-    return _message_queues.get(user_id)
+def _has_status(task: MessageTask) -> bool:
+    """False for a subagent topic's task: no status message is shown there."""
+    return not (task.window_id or "").startswith(AGENT_WINDOW_PREFIX)
+
+
+def get_message_queue(bot: Bot, user_id: int) -> asyncio.Queue[MessageTask] | None:
+    """Get bot's message queue for a user (if exists)."""
+    return _message_queues.get((bot.id, user_id))
 
 
 def get_or_create_queue(bot: Bot, user_id: int) -> asyncio.Queue[MessageTask]:
-    """Get or create message queue and worker for a user."""
-    if user_id not in _message_queues:
-        _message_queues[user_id] = asyncio.Queue()
-        _queue_locks[user_id] = asyncio.Lock()
-        # Start worker task for this user
-        _queue_workers[user_id] = asyncio.create_task(
-            _message_queue_worker(bot, user_id)
-        )
-    return _message_queues[user_id]
+    """Get or create bot's message queue and worker for a user."""
+    lane = (bot.id, user_id)
+    if lane not in _message_queues:
+        _message_queues[lane] = asyncio.Queue()
+        _queue_locks[lane] = asyncio.Lock()
+        # Start worker task for this lane
+        _queue_workers[lane] = asyncio.create_task(_message_queue_worker(bot, user_id))
+    return _message_queues[lane]
 
 
 def _inspect_queue(queue: asyncio.Queue[MessageTask]) -> list[MessageTask]:
@@ -520,17 +536,18 @@ def _fold_tool_batch(texts: list[str]) -> str:
 
 
 async def _message_queue_worker(bot: Bot, user_id: int) -> None:
-    """Process message tasks for a user sequentially."""
-    queue = _message_queues[user_id]
-    lock = _queue_locks[user_id]
-    logger.info(f"Message queue worker started for user {user_id}")
+    """Process bot's message tasks for a user sequentially."""
+    lane = (bot.id, user_id)
+    queue = _message_queues[lane]
+    lock = _queue_locks[lane]
+    logger.info(f"Message queue worker started for user {user_id} (bot {bot.id})")
 
     while True:
         try:
             task = await queue.get()
             try:
                 # Flood control: drop status, wait for content
-                flood_end = _flood_until.get(user_id, 0)
+                flood_end = _flood_until.get(lane, 0)
                 if flood_end > 0:
                     remaining = flood_end - time.monotonic()
                     if remaining > 0:
@@ -545,7 +562,7 @@ async def _message_queue_worker(bot: Bot, user_id: int) -> None:
                         )
                         await asyncio.sleep(remaining)
                     # Ban expired
-                    _flood_until.pop(user_id, None)
+                    _flood_until.pop(lane, None)
                     logger.info("Flood control lifted for user %d", user_id)
 
                 if task.task_type == "content":
@@ -574,7 +591,7 @@ async def _message_queue_worker(bot: Bot, user_id: int) -> None:
                     for _ in range(absorbed + merge_count):
                         queue.task_done()
                 chat_id = session_manager.resolve_chat_id(user_id, task.thread_id)
-                if is_topic_gone(chat_id, task.thread_id):
+                if is_topic_gone(bot, chat_id, task.thread_id):
                     # Topic deleted: nowhere to deliver, the poller unbinds it
                     logger.debug(
                         f"Dropped {task.task_type} task for deleted topic "
@@ -656,7 +673,7 @@ async def _deliver_task(bot: Bot, user_id: int, task: MessageTask) -> None:
                 delay = float(_retry_after_seconds(e))
                 if delay > FLOOD_CONTROL_MAX_WAIT:
                     # Long ban: keep status traffic off until it expires
-                    _flood_until[user_id] = time.monotonic() + delay
+                    _flood_until[(bot.id, user_id)] = time.monotonic() + delay
             else:
                 delay = min(2.0**attempt, RETRY_BACKOFF_MAX)
 
@@ -695,7 +712,7 @@ async def _send_task_images(bot: Bot, chat_id: int, task: MessageTask) -> None:
         len(task.image_data),
         task.thread_id,
     )
-    await _pace(chat_id)
+    await _pace(bot, chat_id)
     await send_photo(
         bot,
         chat_id,
@@ -740,7 +757,7 @@ async def _send_task_tables(bot: Bot, chat_id: int, task: MessageTask) -> None:
     # Tables are popped as they go out, so a retry resumes at the failed one
     while task.tables:
         table = task.tables[0]
-        await _pace(chat_id)
+        await _pace(bot, chat_id)
         ok = config.native_tables and await send_rich_markdown(
             bot,
             chat_id,
@@ -760,9 +777,11 @@ async def _process_table_task(bot: Bot, user_id: int, task: MessageTask) -> None
     """
     chat_id = session_manager.resolve_chat_id(user_id, task.thread_id)
     # The table is a new message: the status message must not stay above it
-    await _do_clear_status_message(bot, user_id, task.thread_id or 0)
+    if _has_status(task):
+        await _do_clear_status_message(bot, user_id, task.thread_id or 0)
     await _send_task_tables(bot, chat_id, task)
-    _turn_has_output.add((user_id, task.thread_id or 0))
+    if _has_status(task):
+        _turn_has_output.add((user_id, task.thread_id or 0))
 
 
 def _give_up_on_upload(task: MessageTask, error: Exception) -> bool:
@@ -850,7 +869,7 @@ async def _process_content_task(bot: Bot, user_id: int, task: MessageTask) -> No
         if edit_msg_id is not None:
             # The status message (if any) stays: it is still below the edited
             # tool_use message, so deleting and re-sending it would buy nothing
-            await _pace(chat_id)
+            await _pace(bot, chat_id)
             if await _edit_tool_message(bot, chat_id, edit_msg_id, task):
                 task.parts = []
             # Edited, or permanently failed and sent as a new message below
@@ -861,10 +880,10 @@ async def _process_content_task(bot: Bot, user_id: int, task: MessageTask) -> No
     while task.parts:
         part = task.parts[0]
         sent_msg_id: int | None = None
-        await _pace(chat_id)
+        await _pace(bot, chat_id)
 
         # For first part, try to convert status message to content (edit instead of delete)
-        if not task.started:
+        if not task.started and _has_status(task):
             sent_msg_id = await _convert_status_to_content(
                 bot,
                 user_id,
@@ -896,12 +915,13 @@ async def _process_content_task(bot: Bot, user_id: int, task: MessageTask) -> No
     # 4. Send attachments: tables (native, PNG fallback), then images. They
     # are new messages, so a status message still shown (after an in-place
     # tool_result edit) goes first to keep the status last.
-    if task.tables or task.image_data:
+    if (task.tables or task.image_data) and _has_status(task):
         await _do_clear_status_message(bot, user_id, tid)
     await _send_task_attachments(bot, chat_id, task)
 
     # 5. Claude's output is on screen: no status for the rest of the turn
-    _turn_has_output.add((user_id, tid))
+    if _has_status(task):
+        _turn_has_output.add((user_id, tid))
 
 
 async def _synthesize_segment(segment: str, user_id: int) -> bytes | None:
@@ -970,7 +990,7 @@ async def _process_voice_task(bot: Bot, user_id: int, task: MessageTask) -> None
                 task.voice_sent += 1
                 continue
             try:
-                await _pace(chat_id)
+                await _pace(bot, chat_id)
                 await bot.send_voice(
                     chat_id=chat_id,
                     voice=audio,
@@ -1221,7 +1241,7 @@ async def enqueue_status_update(
 ) -> None:
     """Enqueue status update. Skipped if nothing to show or during flood control."""
     # Don't enqueue during flood control — they'd just be dropped
-    flood_end = _flood_until.get(user_id, 0)
+    flood_end = _flood_until.get((bot.id, user_id), 0)
     if flood_end > time.monotonic():
         return
 

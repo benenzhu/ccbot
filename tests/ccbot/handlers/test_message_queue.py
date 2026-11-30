@@ -375,7 +375,7 @@ async def test_flood_control_retries_content_instead_of_dropping_it():
     assert send.await_count == 2
     slept.assert_awaited_once_with(30.0)
     assert task.parts == []
-    message_queue._flood_until.pop(5, None)
+    message_queue._flood_until.pop((bot.id, 5), None)
 
 
 async def test_network_error_retries_only_the_parts_still_missing():
@@ -426,7 +426,7 @@ async def test_status_task_is_dropped_on_flood_control():
 
     process.assert_awaited_once()
     slept.assert_not_awaited()
-    assert message_queue._flood_until.pop(6) > 0  # status traffic paused
+    assert message_queue._flood_until.pop((bot.id, 6)) > 0  # status traffic paused
 
 
 async def test_retry_after_failed_edit_keeps_tool_message_id():
@@ -526,9 +526,9 @@ async def test_worker_releases_tickets_after_delivery_not_before():
             await queue.join()
             assert delivered == ["delivered"]
         finally:
-            message_queue._queue_workers.pop(4242).cancel()
-            message_queue._message_queues.pop(4242, None)
-            message_queue._queue_locks.pop(4242, None)
+            message_queue._queue_workers.pop((bot.id, 4242)).cancel()
+            message_queue._message_queues.pop((bot.id, 4242), None)
+            message_queue._queue_locks.pop((bot.id, 4242), None)
 
 
 async def test_cancelled_worker_keeps_ticket_so_restart_resends():
@@ -550,11 +550,11 @@ async def test_cancelled_worker_keeps_ticket_so_restart_resends():
         )
         await asyncio.sleep(0)
         await asyncio.sleep(0)
-        worker = message_queue._queue_workers.pop(4343)
+        worker = message_queue._queue_workers.pop((bot.id, 4343))
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
-        message_queue._message_queues.pop(4343, None)
-        message_queue._queue_locks.pop(4343, None)
+        message_queue._message_queues.pop((bot.id, 4343), None)
+        message_queue._queue_locks.pop((bot.id, 4343), None)
 
     assert delivered == []
 
@@ -600,26 +600,30 @@ async def test_enqueue_content_holds_the_message_ticket():
 
 
 async def test_pacing_allows_a_burst_then_one_message_per_interval():
+    bot = AsyncMock()
     with (
         patch.object(message_queue.time, "monotonic", return_value=1000.0),
         patch.object(message_queue.asyncio, "sleep", new_callable=AsyncMock) as slept,
     ):
         for _ in range(message_queue.CHAT_SEND_BURST + 3):
-            await message_queue._pace(777)
+            await message_queue._pace(bot, 777)
 
     assert [call.args[0] for call in slept.await_args_list] == [1.0, 2.0, 3.0]
 
 
 async def test_pacing_is_per_chat_and_recovers_when_idle():
+    bot, other_bot = AsyncMock(), AsyncMock()
     clock = patch.object(message_queue.time, "monotonic", return_value=1000.0)
     with clock as now:
         for _ in range(message_queue.CHAT_SEND_BURST):
-            assert message_queue._try_pace(777)
-        assert not message_queue._try_pace(777)  # burst used up
-        assert message_queue._try_pace(888)  # another chat is unaffected
+            assert message_queue._try_pace(bot, 777)
+        assert not message_queue._try_pace(bot, 777)  # burst used up
+        assert message_queue._try_pace(bot, 888)  # another chat is unaffected
+        # The other bot's chat with the same user is another chat too
+        assert message_queue._try_pace(other_bot, 777)
 
         now.return_value += message_queue.CHAT_SEND_INTERVAL
-        assert message_queue._try_pace(777)  # one slot per interval comes back
+        assert message_queue._try_pace(bot, 777)  # one slot per interval comes back
 
 
 async def test_replay_sized_backlog_is_spread_out_not_blasted():
@@ -658,7 +662,7 @@ async def test_status_update_is_skipped_while_chat_has_no_free_slot():
         patch.object(message_queue, "_do_send_status_message", AsyncMock()) as send,
     ):
         for _ in range(message_queue.CHAT_SEND_BURST):
-            message_queue._try_pace(777)
+            message_queue._try_pace(bot, 777)
         await message_queue._process_status_update_task(bot, 5, task)
         send.assert_not_awaited()
 
@@ -756,9 +760,9 @@ async def test_worker_sends_backlogged_tool_call_once_instead_of_send_plus_edit(
             queue.put_nowait(_tool_task("tool_result", "A"))
             await asyncio.wait_for(queue.join(), 1)  # both tasks accounted for
         finally:
-            message_queue._queue_workers.pop(4444).cancel()
-            message_queue._message_queues.pop(4444, None)
-            message_queue._queue_locks.pop(4444, None)
+            message_queue._queue_workers.pop((bot.id, 4444)).cancel()
+            message_queue._message_queues.pop((bot.id, 4444), None)
+            message_queue._queue_locks.pop((bot.id, 4444), None)
 
     assert [call.args[2] for call in send.await_args_list] == ["tool_result A"]
     bot.edit_message_text.assert_not_awaited()
@@ -845,9 +849,9 @@ async def test_worker_batches_tool_calls_only_while_the_window_is_busy():
                         queue.put_nowait(item)
                 await asyncio.wait_for(queue.join(), 1)
             finally:
-                message_queue._queue_workers.pop(4445).cancel()
-                message_queue._message_queues.pop(4445, None)
-                message_queue._queue_locks.pop(4445, None)
+                message_queue._queue_workers.pop((bot.id, 4445)).cancel()
+                message_queue._message_queues.pop((bot.id, 4445), None)
+                message_queue._queue_locks.pop((bot.id, 4445), None)
         return [call.args[2] for call in send.await_args_list]
 
     assert await sends(message_queue.STATUS_RESERVE + 1) == [
@@ -1015,7 +1019,7 @@ async def test_attachments_after_tool_result_edit_do_not_land_below_status():
 async def test_worker_drops_tasks_for_a_deleted_topic():
     bot = AsyncMock()
     held, delivered = _ticket()
-    message_sender._gone_topics.add((777, 42))
+    message_sender._gone_topics.add((bot.id, 777, 42))
     send = AsyncMock()
     resolve, fallback, status, sleep = _content_patches(send)
     with resolve, fallback, status, sleep:
@@ -1032,9 +1036,9 @@ async def test_worker_drops_tasks_for_a_deleted_topic():
             )
             await asyncio.wait_for(queue.join(), 1)
         finally:
-            message_queue._queue_workers.pop(4545).cancel()
-            message_queue._message_queues.pop(4545, None)
-            message_queue._queue_locks.pop(4545, None)
+            message_queue._queue_workers.pop((bot.id, 4545)).cancel()
+            message_queue._message_queues.pop((bot.id, 4545), None)
+            message_queue._queue_locks.pop((bot.id, 4545), None)
 
     send.assert_not_awaited()
     assert delivered == ["delivered"]  # the monitor offset moves on
@@ -1078,3 +1082,50 @@ def test_merged_parts_stay_apart_when_escaping_would_overflow():
     parts = ["short"]
     message_queue._append_parts(parts, [heavy])
     assert parts == ["short", heavy]
+
+
+# --- Two bots: the subagent bot's chat with a user is a lane of its own ---
+
+
+async def test_each_bot_has_its_own_queue_for_a_user():
+    bot, subagent_bot = AsyncMock(), AsyncMock()
+    try:
+        main = message_queue.get_or_create_queue(bot, 4646)
+        sub = message_queue.get_or_create_queue(subagent_bot, 4646)
+        assert main is not sub
+        assert message_queue.get_message_queue(bot, 4646) is main
+        assert message_queue.get_message_queue(subagent_bot, 4646) is sub
+    finally:
+        for b in (bot, subagent_bot):
+            message_queue._queue_workers.pop((b.id, 4646)).cancel()
+            message_queue._message_queues.pop((b.id, 4646), None)
+            message_queue._queue_locks.pop((b.id, 4646), None)
+
+
+@pytest.mark.usefixtures("_clean_status_state")
+async def test_a_subagent_topic_leaves_the_main_topics_status_alone():
+    """The two bots' topic ids may coincide: topic 42 here is another chat's."""
+    subagent_bot = AsyncMock()
+    message_queue._status_msg_info[(5, 42)] = (55, "@1", "Working…")
+    task = MessageTask(
+        task_type="content",
+        window_id=f"{message_queue.AGENT_WINDOW_PREFIX}a1",
+        thread_id=42,
+        parts=["subagent says hi"],
+        image_data=[("image/png", b"png")],
+    )
+    send = AsyncMock(return_value=AsyncMock(message_id=9))
+    resolve, fallback, _status, sleep = _content_patches(send)
+    with (
+        resolve,
+        fallback,
+        sleep,
+        patch.object(message_queue, "send_photo", AsyncMock()),
+    ):
+        await message_queue._process_content_task(subagent_bot, 5, task)
+
+    send.assert_awaited_once()  # a new message, not an edit of the status
+    subagent_bot.edit_message_text.assert_not_awaited()
+    subagent_bot.delete_message.assert_not_awaited()
+    assert message_queue._status_msg_info[(5, 42)] == (55, "@1", "Working…")
+    assert (5, 42) not in message_queue._turn_has_output

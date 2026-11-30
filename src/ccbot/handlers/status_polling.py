@@ -5,7 +5,7 @@ Provides background polling of terminal status lines for all active users:
   - Detects interactive UIs (permission prompts) not triggered via JSONL
   - Updates status messages in Telegram
   - Keeps each topic's status light (🟢 working / 🟡 background) current,
-    subagent topics' too
+    the subagent bot's topics' too
   - Polls thread_bindings (each topic = one window)
   - Cleans up deleted topics (kills tmux window + unbinds thread) once a send
     to them has failed — Telegram sends no update on deletion, and probing
@@ -129,8 +129,12 @@ async def update_status_message(
         end_turn(user_id, thread_id)
 
 
-async def status_poll_loop(bot: Bot) -> None:
-    """Background task to poll terminal status for all thread-bound windows."""
+async def status_poll_loop(bot: Bot, subagent_bot: Bot) -> None:
+    """Background task to poll terminal status for all thread-bound windows.
+
+    bot is the main bot (the windows' topics); subagent_bot has the subagent
+    topics, whose lights it keeps too.
+    """
     logger.info("Status polling started (interval: %ss)", STATUS_POLL_INTERVAL)
     while True:
         try:
@@ -138,7 +142,7 @@ async def status_poll_loop(bot: Bot) -> None:
                 try:
                     # Topic deleted (a send to it failed) — kill window, unbind
                     chat_id = session_manager.resolve_chat_id(user_id, thread_id)
-                    if is_topic_gone(chat_id, thread_id):
+                    if is_topic_gone(bot, chat_id, thread_id):
                         w = await tmux_manager.find_window_by_id(wid)
                         if w:
                             await tmux_manager.kill_window(w.window_id)
@@ -169,7 +173,7 @@ async def status_poll_loop(bot: Bot) -> None:
                     # UI detection happens unconditionally in update_status_message.
                     # Status enqueue is skipped inside update_status_message when
                     # interactive UI is detected (returns early) or when queue is non-empty.
-                    queue = get_message_queue(user_id)
+                    queue = get_message_queue(bot, user_id)
                     skip_status = queue is not None and not queue.empty()
 
                     await update_status_message(
@@ -184,7 +188,7 @@ async def status_poll_loop(bot: Bot) -> None:
                         f"Status update error for user {user_id} "
                         f"thread {thread_id}: {e}"
                     )
-            await update_subagent_lights(bot)
+            await update_subagent_lights(subagent_bot)
         except Exception as e:
             logger.error(f"Status poll loop error: {e}")
 

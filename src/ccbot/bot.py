@@ -10,15 +10,20 @@ Core responsibilities:
     interactive UI navigation, screenshot refresh and window size.
   - Topic-based routing: each named topic binds to one tmux window.
     Unbound topics trigger the directory browser to create a new session.
-  - Photo handling: photos sent by user are downloaded and forwarded
-    to Claude Code as file paths (photo_handler).
+  - Photo and file handling: photos and files (documents) sent by the user
+    are downloaded and forwarded to Claude Code as file paths
+    (photo_handler, document_handler).
   - Voice handling: voice messages are transcribed via OpenAI API and
     forwarded as text (voice_handler).
   - Automatic cleanup: closing a topic kills the associated window
     (topic_closed_handler). Unsupported content (stickers, etc.)
     is rejected with a warning (unsupported_content_handler).
-  - Subagent topics: a subagent's messages go to a topic of its own
-    (handlers/subagent_topics.py); messages sent there are refused.
+  - Subagent topics: a subagent's messages go to a topic of its own, in the
+    subagent bot's chat (handlers/subagent_topics.py). That bot runs as a
+    second Application, started and stopped with the main one; it only
+    answers messages with a pointer back (subagent_bot_message_handler).
+  - Update log: each incoming update's Telegram time, how late it arrived
+    and how many wait behind it (log_update_delay, before every handler).
   - Bot lifecycle management: post_init, post_shutdown, create_bot.
 
 Handler modules (in handlers/):
@@ -38,6 +43,8 @@ Key functions: create_bot(), handle_new_message(), handle_session_renamed().
 import asyncio
 import io
 import logging
+import os
+import re
 import time
 from pathlib import Path
 from uuid import uuid4
@@ -46,20 +53,22 @@ from telegram import (
     Bot,
     BotCommand,
     CallbackQuery,
+    Document,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InputMediaDocument,
     Message,
     Update,
 )
-from telegram.constants import ChatAction, ForumTopicLimit
-from telegram.error import BadRequest
+from telegram.constants import ChatAction, FileSizeLimit, ForumTopicLimit
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    TypeHandler,
     filters,
 )
 
@@ -159,6 +168,7 @@ from .markdown_v2 import (
 )
 from .monitor_state import TrackedSession
 from .rate_limit import TelegramRateLimiter
+from .request_log import PollLogRequest
 from .screenshot import text_to_image
 from .session import DeadBinding, session_manager
 from .session_monitor import NewMessage, SessionMonitor
@@ -179,6 +189,16 @@ _status_poll_task: asyncio.Task | None = None
 
 # Resumes topics whose windows died with the tmux server (startup only)
 _revive_task: asyncio.Task | None = None
+
+# The subagent bot (TELEGRAM_SUBAGENT_BOT_TOKEN): a second Application, whose
+# private chat with the user shows the subagent topics. Built by create_bot,
+# started and stopped by the main Application's post_init / post_shutdown.
+_subagent_app: Application | None = None
+
+
+class SubagentBotError(RuntimeError):
+    """The subagent bot can't be used; ccbot doesn't start without it."""
+
 
 # Claude Code commands shown in bot menu (forwarded via tmux)
 CC_COMMANDS: dict[str, str] = {
@@ -212,22 +232,62 @@ def _get_thread_id(update: Update) -> int | None:
 # --- Command handlers ---
 
 
-# A subagent's topic only shows what the subagent does
-SUBAGENT_TOPIC_REPLY = (
-    "🤖 This topic shows a subagent of “{parent}”; it can't take messages. "
-    "Write in “{parent}” instead."
+# Anything sent to the subagent bot: it only shows what the subagents do
+SUBAGENT_BOT_REPLY = (
+    "🤖 This bot only shows subagents; it can't take messages. "
+    "Write in {where} with @{main_bot} instead."
 )
 
 
-async def _refuse_in_subagent_topic(
-    message: Message, user_id: int, thread_id: int | None
-) -> bool:
-    """Answer a message sent to a subagent's topic; True if it was one."""
-    sub = subagent_topic(user_id, thread_id)
-    if sub is None:
-        return False
-    await safe_reply(message, SUBAGENT_TOPIC_REPLY.format(parent=sub.parent_name))
-    return True
+async def subagent_bot_message_handler(
+    update: Update, context: ContextTypes.DEFAULT_TYPE
+) -> None:
+    """The subagent bot's only handler: point the user back to the main bot."""
+    user = update.effective_user
+    message = update.message
+    if not user or not message or not is_user_allowed(user.id):
+        return
+    sub = subagent_topic(context.bot, user.id, message.message_thread_id)
+    where = f"“{sub.parent_name}”" if sub else "the session's topic"
+    main_bot: Bot = context.bot_data["main_bot"]
+    await safe_reply(
+        message, SUBAGENT_BOT_REPLY.format(where=where, main_bot=main_bot.username)
+    )
+
+
+async def log_update_delay(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log each incoming update: when Telegram got it, and how late it is.
+
+    Runs before every other handler (group -1). A message that reaches ccbot
+    late with an early date was delivered late (Telegram, or polling); one
+    whose date is late too was sent late by the client. "queued" counts the
+    updates still waiting behind it: a handler holding them up.
+    """
+    query = update.callback_query
+    source = update.message or (query.message if query else None)
+    kind = "message" if update.message else "callback" if query else "other"
+    thread = getattr(source, "message_thread_id", None)
+    queued = context.application.update_queue.qsize()
+    if update.message is None:
+        # A button press carries no time of its own
+        logger.info(
+            "Update %d: %s, thread=%s, queued=%d",
+            update.update_id,
+            kind,
+            thread,
+            queued,
+        )
+        return
+    sent = update.message.date
+    logger.info(
+        "Update %d: %s, thread=%s, sent=%s, delay=%.1fs, queued=%d",
+        update.update_id,
+        kind,
+        thread,
+        sent.strftime("%H:%M:%S"),
+        time.time() - sent.timestamp(),
+        queued,
+    )
 
 
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -843,9 +903,6 @@ async def forward_command_handler(
     if chat and chat.type in ("group", "supergroup"):
         session_manager.set_group_chat_id(user.id, thread_id, chat.id)
 
-    if await _refuse_in_subagent_topic(update.message, user.id, thread_id):
-        return
-
     cmd_text = update.message.text or ""
     # The full text is already a slash command like "/clear" or "/compact foo"
     cc_slash = cmd_text.split("@")[0]  # strip bot mention
@@ -895,13 +952,98 @@ async def unsupported_content_handler(
     logger.debug("Unsupported content from user %d", user.id)
     await safe_reply(
         update.message,
-        "⚠ Only text, photo, and voice messages are supported. Stickers, video, and other media cannot be forwarded to Claude Code.",
+        "⚠ Only text, photos, files and voice messages are supported. Stickers, video, and other media cannot be forwarded to Claude Code.",
     )
+
+
+async def _media_window(update: Update, user_id: int) -> tuple[str, int] | None:
+    """(window_id, thread_id) a photo, file or voice message goes to.
+
+    None, after telling the user why, when the topic has no live window.
+    """
+    message = update.message
+    assert message is not None
+    thread_id = _get_thread_id(update)
+    if message.chat.type in ("group", "supergroup") and thread_id is not None:
+        session_manager.set_group_chat_id(user_id, thread_id, message.chat.id)
+
+    # Must be in a named topic
+    if thread_id is None:
+        await safe_reply(
+            message,
+            "❌ Please use a named topic. Create a new topic to start a session.",
+        )
+        return None
+
+    wid = session_manager.get_window_for_thread(user_id, thread_id)
+    if wid is None:
+        await safe_reply(
+            message,
+            "❌ No session bound to this topic. Send a text message first to create one.",
+        )
+        return None
+
+    if not await tmux_manager.find_window_by_id(wid):
+        display = session_manager.get_display_name(wid)
+        session_manager.unbind_thread(user_id, thread_id)
+        await safe_reply(
+            message,
+            f"❌ Window '{display}' no longer exists. Binding removed.\n"
+            "Send a message to start a new session.",
+        )
+        return None
+    return wid, thread_id
+
+
+async def _forward_media(
+    message: Message,
+    user_id: int,
+    target: tuple[str, int],
+    text: str,
+    confirmation: str,
+) -> None:
+    """Type what a media message became into its window, then confirm it."""
+    wid, thread_id = target
+    await message.chat.send_action(ChatAction.TYPING)
+    clear_status_msg_info(user_id, thread_id)
+
+    success, error = await session_manager.send_to_window(wid, text)
+    if not success:
+        await safe_reply(message, f"❌ {error}")
+        return
+    await safe_reply(message, confirmation)
+
+
+def _with_caption(caption: str | None, attached: str) -> str:
+    """What Claude gets for an attachment: the caption, then where it is."""
+    return f"{caption}\n\n{attached}" if caption else attached
 
 
 # --- Image directory for incoming photos ---
 _IMAGES_DIR = ccbot_dir() / "images"
 _IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+
+# --- Directory for incoming files (documents), kept like the images ---
+_FILES_DIR = ccbot_dir() / "files"
+_FILES_DIR.mkdir(parents=True, exist_ok=True)
+
+# Characters kept of a file's own name (stem and extension), so the saved
+# name stays well under the filesystem's 255 bytes
+_FILE_STEM_CHARS = 80
+_FILE_SUFFIX_CHARS = 16
+
+
+def _saved_file_name(document: Document) -> str:
+    """<timestamp>_<file_unique_id>_<name>: unique, and keeps the name.
+
+    The name is the sender's, so only its last component is used, with
+    anything but letters, digits, '.', '-' and '_' replaced.
+    """
+    name = Path(document.file_name or "").name
+    name = re.sub(r"[^\w.\-]+", "_", name).strip("._") or "file"
+    stem, suffix = os.path.splitext(name)
+    name = stem[:_FILE_STEM_CHARS] + suffix[:_FILE_SUFFIX_CHARS]
+    return f"{int(time.time())}_{document.file_unique_id}_{name}"
 
 
 async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -915,39 +1057,8 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     if not update.message or not update.message.photo:
         return
 
-    chat = update.message.chat
-    thread_id = _get_thread_id(update)
-    if chat.type in ("group", "supergroup") and thread_id is not None:
-        session_manager.set_group_chat_id(user.id, thread_id, chat.id)
-
-    # Must be in a named topic
-    if thread_id is None:
-        await safe_reply(
-            update.message,
-            "❌ Please use a named topic. Create a new topic to start a session.",
-        )
-        return
-
-    if await _refuse_in_subagent_topic(update.message, user.id, thread_id):
-        return
-
-    wid = session_manager.get_window_for_thread(user.id, thread_id)
-    if wid is None:
-        await safe_reply(
-            update.message,
-            "❌ No session bound to this topic. Send a text message first to create one.",
-        )
-        return
-
-    w = await tmux_manager.find_window_by_id(wid)
-    if not w:
-        display = session_manager.get_display_name(wid)
-        session_manager.unbind_thread(user.id, thread_id)
-        await safe_reply(
-            update.message,
-            f"❌ Window '{display}' no longer exists. Binding removed.\n"
-            "Send a message to start a new session.",
-        )
+    target = await _media_window(update, user.id)
+    if target is None:
         return
 
     # Download the highest-resolution photo
@@ -959,23 +1070,62 @@ async def photo_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     file_path = _IMAGES_DIR / filename
     await tg_file.download_to_drive(file_path)
 
-    # Build the message to send to Claude Code
-    caption = update.message.caption or ""
-    if caption:
-        text_to_send = f"{caption}\n\n(image attached: {file_path})"
-    else:
-        text_to_send = f"(image attached: {file_path})"
+    await _forward_media(
+        update.message,
+        user.id,
+        target,
+        _with_caption(update.message.caption, f"(image attached: {file_path})"),
+        "📷 Image sent to Claude Code.",
+    )
 
-    await update.message.chat.send_action(ChatAction.TYPING)
-    clear_status_msg_info(user.id, thread_id)
 
-    success, message = await session_manager.send_to_window(wid, text_to_send)
-    if not success:
-        await safe_reply(update.message, f"❌ {message}")
+async def document_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Handle files sent by the user: save under ~/.ccbot/files, forward the path.
+
+    Claude Code reads the file itself (its Read tool handles text, PDFs and
+    images). A bot can download files up to 20 MB only.
+    """
+    user = update.effective_user
+    if not user or not is_user_allowed(user.id):
+        if update.message:
+            await safe_reply(update.message, "You are not authorized to use this bot.")
         return
 
-    # Confirm to user
-    await safe_reply(update.message, "📷 Image sent to Claude Code.")
+    message = update.message
+    if not message or not message.document:
+        return
+    document = message.document
+
+    target = await _media_window(update, user.id)
+    if target is None:
+        return
+
+    limit = FileSizeLimit.FILESIZE_DOWNLOAD
+    size = document.file_size or 0
+    if size > limit:
+        await safe_reply(
+            message,
+            f"❌ The file is {size / 1e6:.1f} MB; a bot can only download "
+            f"files up to {limit / 1e6:.0f} MB.",
+        )
+        return
+
+    file_path = _FILES_DIR / _saved_file_name(document)
+    try:
+        tg_file = await document.get_file()
+        await tg_file.download_to_drive(file_path)
+    except TelegramError as e:
+        logger.warning("File download failed (%s): %s", document.file_name, e)
+        await safe_reply(message, f"❌ Could not download the file: {e}")
+        return
+
+    await _forward_media(
+        message,
+        user.id,
+        target,
+        _with_caption(message.caption, f"(file attached: {file_path})"),
+        f"📎 File sent to Claude Code: `{file_path}`",
+    )
 
 
 async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -997,38 +1147,8 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         )
         return
 
-    chat = update.message.chat
-    thread_id = _get_thread_id(update)
-    if chat.type in ("group", "supergroup") and thread_id is not None:
-        session_manager.set_group_chat_id(user.id, thread_id, chat.id)
-
-    if thread_id is None:
-        await safe_reply(
-            update.message,
-            "❌ Please use a named topic. Create a new topic to start a session.",
-        )
-        return
-
-    if await _refuse_in_subagent_topic(update.message, user.id, thread_id):
-        return
-
-    wid = session_manager.get_window_for_thread(user.id, thread_id)
-    if wid is None:
-        await safe_reply(
-            update.message,
-            "❌ No session bound to this topic. Send a text message first to create one.",
-        )
-        return
-
-    w = await tmux_manager.find_window_by_id(wid)
-    if not w:
-        display = session_manager.get_display_name(wid)
-        session_manager.unbind_thread(user.id, thread_id)
-        await safe_reply(
-            update.message,
-            f"❌ Window '{display}' no longer exists. Binding removed.\n"
-            "Send a message to start a new session.",
-        )
+    target = await _media_window(update, user.id)
+    if target is None:
         return
 
     # Download voice as in-memory bytes
@@ -1046,15 +1166,7 @@ async def voice_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await safe_reply(update.message, f"⚠ Transcription failed: {e}")
         return
 
-    await update.message.chat.send_action(ChatAction.TYPING)
-    clear_status_msg_info(user.id, thread_id)
-
-    success, message = await session_manager.send_to_window(wid, text)
-    if not success:
-        await safe_reply(update.message, f"❌ {message}")
-        return
-
-    await safe_reply(update.message, f'🎤 "{text}"')
+    await _forward_media(update.message, user.id, target, text, f'🎤 "{text}"')
 
 
 # Active bash capture tasks: (user_id, thread_id) → asyncio.Task
@@ -1227,9 +1339,6 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             update.message,
             "❌ Please use a named topic. Create a new topic to start a session.",
         )
-        return
-
-    if await _refuse_in_subagent_topic(update.message, user.id, thread_id):
         return
 
     wid = session_manager.get_window_for_thread(user.id, thread_id)
@@ -2316,11 +2425,12 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
 # --- Streaming response / notifications ---
 
 
-async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
+async def handle_new_message(msg: NewMessage, bot: Bot, subagent_bot: Bot) -> None:
     """Handle a new assistant message — enqueue for sequential processing.
 
     Messages are queued per-user to ensure status messages always appear last.
-    Routes via thread_bindings to deliver to the correct topic.
+    Routes via thread_bindings to deliver to the correct topic. A subagent's
+    message goes to its topic in subagent_bot's chat, sent by that bot.
     """
     status = "complete" if msg.is_complete else "streaming"
     logger.info(
@@ -2331,6 +2441,7 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
     # Find users whose thread-bound window matches this session; a
     # subagent's message goes to the subagent's own topic instead
     if msg.agent_id:
+        bot = subagent_bot
         active_users = await topics_for_message(bot, msg)
     else:
         active_users = await session_manager.find_users_for_session(msg.session_id)
@@ -2364,7 +2475,7 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
             # Mark interactive mode BEFORE sleeping so polling skips this window
             set_interactive_mode(user_id, wid, thread_id)
             # Flush pending messages (e.g. plan content) before sending interactive UI
-            queue = get_message_queue(user_id)
+            queue = get_message_queue(bot, user_id)
             if queue:
                 await queue.join()
             # Wait briefly for Claude Code to render the question UI
@@ -2386,8 +2497,9 @@ async def handle_new_message(msg: NewMessage, bot: Bot) -> None:
                 # UI not rendered — clear the early-set mode
                 clear_interactive_mode(user_id, thread_id)
 
-        # Any non-interactive message means the interaction is complete — delete the UI message
-        if get_interactive_msg_id(user_id, thread_id):
+        # Any non-interactive message means the interaction is complete — delete
+        # the UI message (the main bot's: a subagent's topic is another chat)
+        if not msg.agent_id and get_interactive_msg_id(user_id, thread_id):
             await clear_interactive_msg(user_id, bot, thread_id)
 
         # Skip tool call notifications when CCBOT_SHOW_TOOL_CALLS=false
@@ -2536,8 +2648,52 @@ async def _revive_topics(dead: list[DeadBinding]) -> None:
     )
 
 
+async def _start_subagent_bot(app: Application) -> None:
+    """Start the subagent bot, after checking it can show the subagent topics.
+
+    Raises SubagentBotError when it can't: a refused token, Threaded Mode off,
+    or a user who never started it (a bot can't open a chat itself).
+    """
+    try:
+        await app.initialize()
+    except TelegramError as e:
+        raise SubagentBotError(
+            f"TELEGRAM_SUBAGENT_BOT_TOKEN was refused by Telegram: {e}"
+        ) from e
+    username = app.bot.username
+    if not app.bot.bot.has_topics_enabled:
+        raise SubagentBotError(
+            f"Turn on Threaded Mode for the subagent bot @{username} "
+            "(@BotFather > Open App > the bot > Settings > Bot Settings)"
+        )
+    for user_id in sorted(config.allowed_users):
+        try:
+            await app.bot.get_chat(user_id)
+        except TelegramError as e:
+            raise SubagentBotError(
+                f"User {user_id} has to send /start to the subagent bot "
+                f"@{username} first ({e})"
+            ) from e
+    await app.start()
+    if app.updater:
+        await app.updater.start_polling(allowed_updates=["message"])
+    logger.info("Subagent bot @%s started", username)
+
+
+async def _stop_subagent_bot(app: Application) -> None:
+    if app.updater and app.updater.running:
+        await app.updater.stop()
+    if app.running:
+        await app.stop()
+    await app.shutdown()
+
+
 async def post_init(application: Application) -> None:
     global session_monitor, _status_poll_task, _revive_task
+
+    assert _subagent_app is not None, "create_bot builds the subagent bot"
+    await _start_subagent_bot(_subagent_app)
+    subagent_bot = _subagent_app.bot
 
     await application.bot.delete_my_commands()
 
@@ -2564,7 +2720,7 @@ async def post_init(application: Application) -> None:
     monitor = SessionMonitor()
 
     async def message_callback(msg: NewMessage) -> None:
-        await handle_new_message(msg, application.bot)
+        await handle_new_message(msg, application.bot, subagent_bot)
 
     monitor.set_message_callback(message_callback)
 
@@ -2581,7 +2737,9 @@ async def post_init(application: Application) -> None:
         _revive_task = asyncio.create_task(_revive_topics(dead_bindings))
 
     # Start status polling task
-    _status_poll_task = asyncio.create_task(status_poll_loop(application.bot))
+    _status_poll_task = asyncio.create_task(
+        status_poll_loop(application.bot, subagent_bot)
+    )
     logger.info("Status polling task started")
 
 
@@ -2608,8 +2766,25 @@ async def post_shutdown(application: Application) -> None:
     await close_transcribe_client()
     await close_tts_client()
 
+    # Last: the queue workers and the poller above send with it
+    if _subagent_app is not None:
+        await _stop_subagent_bot(_subagent_app)
+        logger.info("Subagent bot stopped")
+
+
+def flood_message(application: Application) -> str | None:
+    """Why Telegram's flood control stopped ccbot, if it did (either bot)."""
+    for app in (application, _subagent_app):
+        limiter = app.bot.rate_limiter if app is not None else None
+        message = getattr(limiter, "flood_message", None)
+        if message:
+            return message
+    return None
+
 
 def create_bot() -> Application:
+    global _subagent_app
+
     # At most 15 requests in any 30s and 20 in any 60s across the whole bot
     # (every topic lives in one private chat); a 429 stops ccbot instead of
     # being retried.
@@ -2618,12 +2793,31 @@ def create_bot() -> Application:
         Application.builder()
         .token(config.telegram_bot_token)
         .rate_limiter(rate_limiter)
+        # Each poll is logged; PTB's default for getUpdates is one connection
+        .get_updates_request(PollLogRequest(connection_pool_size=1))
         .post_init(post_init)
         .post_shutdown(post_shutdown)
         .build()
     )
     rate_limiter.on_flood = application.stop_running
 
+    # The subagent bot has limits of its own (Telegram counts per bot); a 429
+    # there stops ccbot just the same
+    subagent_limiter = TelegramRateLimiter(name="subagent")
+    _subagent_app = (
+        Application.builder()
+        .token(config.subagent_bot_token)
+        .rate_limiter(subagent_limiter)
+        .build()
+    )
+    subagent_limiter.on_flood = application.stop_running
+    _subagent_app.bot_data["main_bot"] = application.bot
+    _subagent_app.add_handler(
+        MessageHandler(~filters.StatusUpdate.ALL, subagent_bot_message_handler)
+    )
+
+    # Before every other handler: when each update was sent, how late it is
+    application.add_handler(TypeHandler(Update, log_update_delay), group=-1)
     application.add_handler(CommandHandler("start", start_command))
     application.add_handler(CommandHandler("history", history_command))
     application.add_handler(CommandHandler("screenshot", screenshot_command))
@@ -2652,8 +2846,9 @@ def create_bot() -> Application:
     application.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, text_handler)
     )
-    # Photos: download and forward file path to Claude Code
+    # Photos and files: download and forward file path to Claude Code
     application.add_handler(MessageHandler(filters.PHOTO, photo_handler))
+    application.add_handler(MessageHandler(filters.Document.ALL, document_handler))
     # Voice: transcribe via OpenAI and forward text to Claude Code
     application.add_handler(MessageHandler(filters.VOICE, voice_handler))
     # Catch-all: non-text content (stickers, video, etc.)

@@ -146,9 +146,9 @@ class TestStatusPollerSettingsDetection:
 @pytest.mark.asyncio
 async def test_poll_loop_cleans_up_a_topic_a_send_found_deleted():
     """No periodic probe: a failed send marks the topic, the next poll acts."""
-    bot = AsyncMock()
+    bot, subagent_bot = AsyncMock(), AsyncMock()
     window = MagicMock(window_id="@1")
-    message_sender._gone_topics.add((777, 42))
+    message_sender._gone_topics.add((bot.id, 777, 42))
     try:
         with (
             patch.object(status_polling, "session_manager") as sm,
@@ -166,7 +166,7 @@ async def test_poll_loop_cleans_up_a_topic_a_send_found_deleted():
             tmux.find_window_by_id = AsyncMock(return_value=window)
             tmux.kill_window = AsyncMock()
             with pytest.raises(asyncio.CancelledError):
-                await status_polling.status_poll_loop(bot)
+                await status_polling.status_poll_loop(bot, subagent_bot)
     finally:
         message_sender._gone_topics.clear()
 

@@ -4,6 +4,11 @@ Called by Claude Code's SessionStart hook to maintain a window↔session
 mapping in <CCBOT_DIR>/session_map.json. Also provides `--install` to
 auto-configure the hook in ~/.claude/settings.json.
 
+A claude that the window's claude started itself (a `claude -p` helper, a
+probe in its scratchpad) inherits the pane's TMUX_PANE; its SessionStart is
+ignored (_runs_under_another_claude), or it would take the window over and
+ccbot would follow the helper's transcript instead of the window's.
+
 This module must NOT import config.py (which requires TELEGRAM_BOT_TOKEN),
 since hooks run inside tmux panes where bot env vars are not set.
 Config directory resolution uses utils.ccbot_dir() (shared with config.py).
@@ -34,6 +39,54 @@ _HOOK_COMMAND_SUFFIX = "ccbot hook"
 
 # Hook events we handle; --install registers all of them
 _HOOK_EVENTS = ["SessionStart"]
+
+_PROC = Path("/proc")
+
+
+def _is_claude(proc_dir: Path) -> bool:
+    """The process is Claude Code: the native binary, or node running its CLI."""
+    try:
+        if (proc_dir / "comm").read_text().strip() == "claude":
+            return True
+        argv = (proc_dir / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return False
+    # node /usr/bin/claude, node .../@anthropic-ai/claude-code/cli.js
+    return any(
+        Path(arg.decode(errors="replace")).name == "claude" or b"claude-code/" in arg
+        for arg in argv[:2]
+    )
+
+
+def _parent_pid(proc_dir: Path) -> int | None:
+    try:
+        stat = (proc_dir / "stat").read_text()
+    except OSError:
+        return None
+    # "pid (comm) state ppid ...": comm may hold spaces and parentheses
+    return int(stat.rsplit(")", 1)[1].split()[1])
+
+
+def _runs_under_another_claude(pid: int | None = None, proc: Path = _PROC) -> bool:
+    """True when the claude that ran this hook was itself started by a claude.
+
+    Walks up the process tree from pid (default: the hook's parent): the
+    first claude found ran the hook, a second one above it means nested. The
+    tmux server daemonizes, so a window's own claude has no claude above it.
+    Without /proc (not Linux) nothing counts as nested.
+    """
+    pid = os.getppid() if pid is None else pid
+    claudes = 0
+    seen: set[int] = set()
+    while pid is not None and pid > 1 and pid not in seen:
+        seen.add(pid)
+        proc_dir = proc / str(pid)
+        if _is_claude(proc_dir):
+            claudes += 1
+            if claudes > 1:
+                return True
+        pid = _parent_pid(proc_dir)
+    return False
 
 
 def _find_ccbot_path() -> str:
@@ -224,6 +277,15 @@ def hook_main() -> None:
 
     if event != "SessionStart":
         logger.debug("Ignoring non-SessionStart event: %s", event)
+        return
+
+    if _runs_under_another_claude():
+        logger.info(
+            "Ignoring SessionStart of a claude started by another one "
+            "(session_id=%s, cwd=%s): the window keeps its session",
+            session_id,
+            cwd,
+        )
         return
 
     # Get tmux session:window key for the pane running this hook.

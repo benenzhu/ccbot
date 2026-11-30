@@ -12,6 +12,7 @@ def _base_env(monkeypatch, tmp_path):
     # chdir to tmp_path so load_dotenv won't find the real .env in repo root
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "test:token")
+    monkeypatch.setenv("TELEGRAM_SUBAGENT_BOT_TOKEN", "test:subagent-token")
     monkeypatch.setenv("ALLOWED_USERS", "12345")
     monkeypatch.setenv("CCBOT_DIR", str(tmp_path))
 
@@ -47,6 +48,16 @@ class TestConfigMissingEnv:
     def test_missing_telegram_bot_token(self, monkeypatch):
         monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
         with pytest.raises(ValueError, match="TELEGRAM_BOT_TOKEN"):
+            Config()
+
+    def test_missing_subagent_bot_token(self, monkeypatch):
+        monkeypatch.delenv("TELEGRAM_SUBAGENT_BOT_TOKEN", raising=False)
+        with pytest.raises(ValueError, match="TELEGRAM_SUBAGENT_BOT_TOKEN"):
+            Config()
+
+    def test_subagent_bot_must_be_another_bot(self, monkeypatch):
+        monkeypatch.setenv("TELEGRAM_SUBAGENT_BOT_TOKEN", "test:token")
+        with pytest.raises(ValueError, match="another bot"):
             Config()
 
     def test_missing_allowed_users(self, monkeypatch):

@@ -68,9 +68,11 @@ def is_transient_error(error: BaseException) -> bool:
 
 # Telegram sends no update when a topic is deleted; the first message sent to
 # it fails with one of these instead. Topics seen failing this way are kept
-# here (chat_id, thread_id) until the status poller cleans up their binding.
+# here (bot_id, chat_id, thread_id) until the status poller cleans up their
+# binding. The bot is part of the key: both bots' chats with a user have the
+# user's id as chat_id, and their topic ids may coincide.
 _TOPIC_GONE_MARKERS = ("message thread not found", "topic_id_invalid", "topic_deleted")
-_gone_topics: set[tuple[int, int]] = set()
+_gone_topics: set[tuple[int, int, int]] = set()
 
 
 def is_topic_gone_error(error: BaseException) -> bool:
@@ -81,15 +83,17 @@ def is_topic_gone_error(error: BaseException) -> bool:
     )
 
 
-def is_topic_gone(chat_id: int, thread_id: int | None) -> bool:
-    """True once a send to this topic has failed with a topic-gone error."""
-    return thread_id is not None and (chat_id, thread_id) in _gone_topics
+def is_topic_gone(bot: Bot, chat_id: int, thread_id: int | None) -> bool:
+    """True once a send by bot to this topic has failed with a topic-gone error."""
+    return thread_id is not None and (bot.id, chat_id, thread_id) in _gone_topics
 
 
-def _mark_topic_gone(chat_id: int, thread_id: int | None, error: Exception) -> None:
-    if thread_id is None or (chat_id, thread_id) in _gone_topics:
+def _mark_topic_gone(
+    bot: Bot, chat_id: int, thread_id: int | None, error: Exception
+) -> None:
+    if thread_id is None or (bot.id, chat_id, thread_id) in _gone_topics:
         return
-    _gone_topics.add((chat_id, thread_id))
+    _gone_topics.add((bot.id, chat_id, thread_id))
     logger.warning("Topic %d in chat %d is gone: %s", thread_id, chat_id, error)
 
 
@@ -131,7 +135,7 @@ async def send_with_fallback(
             raise
         if is_topic_gone_error(e):
             # Plain text can't reach a deleted topic either
-            _mark_topic_gone(chat_id, kwargs.get("message_thread_id"), e)
+            _mark_topic_gone(bot, chat_id, kwargs.get("message_thread_id"), e)
             return None
         try:
             return await bot.send_message(
@@ -141,7 +145,7 @@ async def send_with_fallback(
             if must_raise(e):
                 raise
             if is_topic_gone_error(e):
-                _mark_topic_gone(chat_id, kwargs.get("message_thread_id"), e)
+                _mark_topic_gone(bot, chat_id, kwargs.get("message_thread_id"), e)
                 return None
             logger.error(f"Failed to send message to {chat_id}: {e}")
             return None

@@ -49,7 +49,7 @@ async def test_tool_call_tables_stay_inline(content_type: str, text: str, shown:
         session_id="s", text=text, is_complete=True, content_type=content_type
     )
     with _routed() as (content, table):
-        await handle_new_message(msg, AsyncMock())
+        await handle_new_message(msg, AsyncMock(), AsyncMock())
 
     table.assert_not_awaited()
     kwargs = content.await_args.kwargs
@@ -60,7 +60,7 @@ async def test_tool_call_tables_stay_inline(content_type: str, text: str, shown:
 async def test_assistant_prose_tables_still_go_out_as_tables():
     msg = NewMessage(session_id="s", text=f"Results:\n{TABLE}", is_complete=True)
     with _routed() as (content, table):
-        await handle_new_message(msg, AsyncMock())
+        await handle_new_message(msg, AsyncMock(), AsyncMock())
 
     table.assert_awaited_once()
     assert table.await_args.args[3] == (["op", "ms"], [["gemm", "1.5"]])
@@ -76,37 +76,53 @@ async def test_a_subagent_message_goes_to_the_subagent_topic():
         agent_description="Watch job 7",
     )
     topics = AsyncMock(return_value=[(5, "agent:a1", 99)])
+    bot, subagent_bot = AsyncMock(), AsyncMock()
     with (
         _routed() as (content, _),
         patch("ccbot.bot.topics_for_message", topics),
+        patch("ccbot.bot.get_interactive_msg_id", return_value=1234) as ui_msg,
+        patch("ccbot.bot.clear_interactive_msg", AsyncMock()) as clear_ui,
         patch("ccbot.bot.enqueue_voice_message") as voice,
         patch("ccbot.bot.config.tts_enabled", True),
     ):
-        await handle_new_message(msg, AsyncMock())
+        await handle_new_message(msg, bot, subagent_bot)
 
-    topics.assert_awaited_once()
+    # The subagent bot makes the topic and sends to it
+    topics.assert_awaited_once_with(subagent_bot, msg)
     kwargs = content.await_args.kwargs
+    assert kwargs["bot"] is subagent_bot
     assert (kwargs["user_id"], kwargs["window_id"], kwargs["thread_id"]) == (
         5,
         "agent:a1",
         99,
     )
+    # Topic 99 of the main bot's chat is another topic: its UI stays
+    ui_msg.assert_not_called()
+    clear_ui.assert_not_awaited()
     voice.assert_not_called()  # only the main session is read aloud
 
 
-async def test_messages_in_a_subagent_topic_are_refused():
-    from ccbot.bot import SUBAGENT_TOPIC_REPLY, _refuse_in_subagent_topic
+async def test_the_subagent_bot_points_back_to_the_parent_topic():
+    from ccbot.bot import SUBAGENT_BOT_REPLY, subagent_bot_message_handler
 
-    message = MagicMock()
+    message = MagicMock(message_thread_id=99)
+    update = MagicMock(message=message)
+    update.effective_user.id = 12345  # allowed (conftest)
+    context = MagicMock()
+    context.bot_data = {"main_bot": MagicMock(username="ccbot_main_bot")}
     sub = MagicMock(parent_name="ccbot dev")
     with (
-        patch("ccbot.bot.subagent_topic", return_value=sub),
+        patch("ccbot.bot.subagent_topic", return_value=sub) as lookup,
         patch("ccbot.bot.safe_reply", AsyncMock()) as reply,
     ):
-        assert await _refuse_in_subagent_topic(message, 5, 99)
+        await subagent_bot_message_handler(update, context)
+    lookup.assert_called_once_with(context.bot, 12345, 99)
     reply.assert_awaited_once_with(
-        message, SUBAGENT_TOPIC_REPLY.format(parent="ccbot dev")
+        message,
+        SUBAGENT_BOT_REPLY.format(where="“ccbot dev”", main_bot="ccbot_main_bot"),
     )
 
-    with patch("ccbot.bot.subagent_topic", return_value=None):
-        assert not await _refuse_in_subagent_topic(message, 5, 42)
+    update.effective_user.id = 999  # not allowed: no answer
+    with patch("ccbot.bot.safe_reply", AsyncMock()) as reply:
+        await subagent_bot_message_handler(update, context)
+    reply.assert_not_awaited()

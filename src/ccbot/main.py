@@ -35,9 +35,11 @@ def main() -> None:
         print(f"Error: {e}\n")
         print(f"Create {env_path} with the following content:\n")
         print("  TELEGRAM_BOT_TOKEN=your_bot_token_here")
+        print("  TELEGRAM_SUBAGENT_BOT_TOKEN=another_bot_token_for_subagents")
         print("  ALLOWED_USERS=your_telegram_user_id")
         print()
-        print("Get your bot token from @BotFather on Telegram.")
+        print("Get both bot tokens from @BotFather on Telegram (two bots, each")
+        print("with Threaded Mode on; send /start to both).")
         print("Get your user ID from @userinfobot on Telegram.")
         sys.exit(1)
 
@@ -54,14 +56,17 @@ def main() -> None:
     logger.info("Tmux session '%s' ready", session.session_name)
 
     logger.info("Starting Telegram bot...")
-    from .bot import create_bot
+    from .bot import SubagentBotError, create_bot, flood_message
 
     application = create_bot()
-    application.run_polling(allowed_updates=["message", "callback_query"])
+    try:
+        application.run_polling(allowed_updates=["message", "callback_query"])
+    except SubagentBotError as e:
+        sys.exit(f"ccbot stopped: {e}")
 
     # A 429 stops the bot (rate_limit.py): say why on WeCom (Telegram is out)
     # and as the last line
-    flood = getattr(application.bot.rate_limiter, "flood_message", None)
+    flood = flood_message(application)
     if flood:
         from .alert import send_alert
 

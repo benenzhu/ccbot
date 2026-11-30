@@ -124,9 +124,18 @@ async def test_send_to_deleted_topic_marks_it_and_skips_plain_text_retry():
 
     assert sent is None
     bot.send_message.assert_awaited_once()  # plain text can't reach it either
-    assert is_topic_gone(777, 42)
-    assert not is_topic_gone(777, 43)
-    assert not is_topic_gone(777, None)
+    assert is_topic_gone(bot, 777, 42)
+    assert not is_topic_gone(bot, 777, 43)
+    assert not is_topic_gone(bot, 777, None)
+    # The other bot's chat with the user has the same chat_id: its topic 42
+    # is another topic
+    other_bot = AsyncMock()
+    other_bot.id = 2
+    bot.id = 1
+    message_sender._gone_topics.clear()
+    await send_with_fallback(bot, 777, "hello", message_thread_id=42)
+    assert is_topic_gone(bot, 777, 42)
+    assert not is_topic_gone(other_bot, 777, 42)
 
 
 async def test_other_permanent_failure_does_not_mark_topic():
@@ -136,4 +145,4 @@ async def test_other_permanent_failure_does_not_mark_topic():
     await send_with_fallback(bot, 777, "*x", message_thread_id=42)
 
     assert bot.send_message.await_count == 2
-    assert not is_topic_gone(777, 42)
+    assert not is_topic_gone(bot, 777, 42)

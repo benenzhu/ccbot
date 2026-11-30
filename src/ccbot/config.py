@@ -1,7 +1,7 @@
 """Application configuration — reads env vars and exposes a singleton.
 
-Loads TELEGRAM_BOT_TOKEN, ALLOWED_USERS, tmux/Claude paths, and
-monitoring intervals from environment variables (with .env support).
+Loads TELEGRAM_BOT_TOKEN, TELEGRAM_SUBAGENT_BOT_TOKEN, ALLOWED_USERS, tmux/Claude
+paths, and monitoring intervals from environment variables (with .env support).
 .env loading priority: local .env (cwd) > $CCBOT_DIR/.env (default ~/.ccbot).
 The module-level `config` instance is imported by nearly every other module.
 
@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 # Env vars that must not leak to child processes (e.g. Claude Code via tmux)
 SENSITIVE_ENV_VARS = {
     "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_SUBAGENT_BOT_TOKEN",
     "ALLOWED_USERS",
     "OPENAI_API_KEY",
     "AZURE_SPEECH_KEY",
@@ -51,6 +52,19 @@ class Config:
         self.telegram_bot_token: str = os.getenv("TELEGRAM_BOT_TOKEN") or ""
         if not self.telegram_bot_token:
             raise ValueError("TELEGRAM_BOT_TOKEN environment variable is required")
+
+        # A second bot whose private chat shows the subagent topics, so they
+        # don't crowd the main chat (and have a rate limit of their own)
+        self.subagent_bot_token: str = os.getenv("TELEGRAM_SUBAGENT_BOT_TOKEN") or ""
+        if not self.subagent_bot_token:
+            raise ValueError(
+                "TELEGRAM_SUBAGENT_BOT_TOKEN environment variable is required"
+            )
+        if self.subagent_bot_token == self.telegram_bot_token:
+            raise ValueError(
+                "TELEGRAM_SUBAGENT_BOT_TOKEN must be another bot's token than "
+                "TELEGRAM_BOT_TOKEN"
+            )
 
         allowed_users_str = os.getenv("ALLOWED_USERS", "")
         if not allowed_users_str:

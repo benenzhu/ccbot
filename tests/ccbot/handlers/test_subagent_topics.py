@@ -14,21 +14,16 @@ from ccbot.session_monitor import NewMessage
 
 @pytest.fixture
 def topics(tmp_path) -> Iterator[MagicMock]:
-    """Fresh topic and light state on temp files; yields the session_manager mock."""
+    """Fresh topic state on a temp file; yields the session_manager mock."""
     sm = MagicMock()
     sm.find_users_for_session = AsyncMock(return_value=[(5, "@1", 42)])
     sm.get_display_name.return_value = "ccbot"
-    sm.resolve_chat_id.side_effect = lambda user_id, thread_id=None: user_id
     with (
         patch.object(subagent_topics, "SUBAGENT_TOPICS_FILE", tmp_path / "sub.json"),
         patch.object(subagent_topics, "_topics", {}),
         patch.object(subagent_topics, "_failed", set()),
         patch.object(subagent_topics, "session_manager", sm),
         patch.object(subagent_topics, "is_topic_gone", return_value=False),
-        patch.object(topic_light, "LIGHTS_FILE", tmp_path / "lights.json"),
-        patch.object(topic_light, "_shown", {}),
-        patch.object(topic_light, "_pending", {}),
-        patch.object(topic_light, "session_manager", sm),
     ):
         yield sm
 
@@ -45,22 +40,27 @@ def _msg(*, finished: bool = False, agent_file: str = "") -> NewMessage:
     )
 
 
-def _bot(thread_id: int = 99) -> AsyncMock:
+def _bot(thread_id: int = 99, bot_id: int = 7) -> AsyncMock:
     bot = AsyncMock()
+    bot.id = bot_id
     bot.create_forum_topic.return_value = SimpleNamespace(message_thread_id=thread_id)
     return bot
 
 
-async def test_first_message_opens_a_lit_topic_next_to_the_parent(topics: MagicMock):
+async def test_first_message_opens_a_lit_topic_in_the_subagent_bots_chat(
+    topics: MagicMock,
+):
     bot = _bot()
     targets = await subagent_topics.topics_for_message(bot, _msg())
 
+    # The subagent bot's private chat with user 5, whatever chat the parent is in
     bot.create_forum_topic.assert_awaited_once_with(
         chat_id=5, name="🟢 sub-ccbot-Watch job 7"
     )
     assert targets == [(5, "agent:a1b2c3d4e5", 99)]
-    assert topic_light.shown_state(5, 99) == "working"  # no rename needed
-    assert subagent_topics._load()["5:a1b2c3d4e5"].name == "sub-ccbot-Watch job 7"
+    saved = subagent_topics._load()["5:a1b2c3d4e5"]
+    assert saved.name == "sub-ccbot-Watch job 7"
+    assert (saved.bot_id, saved.light) == (7, "working")  # no rename needed
 
     # Later messages reuse the topic
     assert await subagent_topics.topics_for_message(bot, _msg()) == targets
@@ -75,10 +75,24 @@ async def test_topic_name_without_a_description_uses_the_agent_id():
 
 
 async def test_the_topic_is_known_as_a_subagent_topic(topics: MagicMock):
-    await subagent_topics.topics_for_message(_bot(), _msg())
-    sub = subagent_topics.subagent_topic(5, 99)
+    bot = _bot()
+    await subagent_topics.topics_for_message(bot, _msg())
+    sub = subagent_topics.subagent_topic(bot, 5, 99)
     assert sub is not None and sub.parent_name == "ccbot"
-    assert subagent_topics.subagent_topic(5, 42) is None  # the parent's topic
+    assert subagent_topics.subagent_topic(bot, 5, 42) is None
+    # The same topic id in another bot's chat is another topic
+    assert subagent_topics.subagent_topic(_bot(bot_id=8), 5, 99) is None
+
+
+async def test_a_topic_in_another_bots_chat_is_replaced(topics: MagicMock):
+    old_bot, bot = _bot(thread_id=50, bot_id=0), _bot(thread_id=99)
+    await subagent_topics.topics_for_message(old_bot, _msg())  # the main bot's
+
+    targets = await subagent_topics.topics_for_message(bot, _msg())
+
+    bot.create_forum_topic.assert_awaited_once()
+    assert targets == [(5, "agent:a1b2c3d4e5", 99)]
+    assert subagent_topics._load()["5:a1b2c3d4e5"].bot_id == 7
 
 
 async def test_a_refused_topic_is_not_asked_for_again(topics: MagicMock):
@@ -108,16 +122,24 @@ async def test_light_turns_done_once_the_subagent_finished(topics: MagicMock, tm
 
     await subagent_topics.topics_for_message(bot, _msg(finished=True))
     assert subagent_topics._topics["5:a1b2c3d4e5"].running is False
-    now = MagicMock(return_value=1000.0)
-    with patch.object(
-        topic_light, "time", SimpleNamespace(monotonic=now, time=lambda: 2e9)
-    ):
-        await subagent_topics.update_subagent_lights(bot)
-        now.return_value = 1030.0  # finishing holds 25s first
-        await subagent_topics.update_subagent_lights(bot)
+    await subagent_topics.update_subagent_lights(bot)
     bot.edit_forum_topic.assert_awaited_once_with(
         chat_id=5, message_thread_id=99, name="✅ sub-ccbot-Watch job 7"
     )
+    assert subagent_topics._load()["5:a1b2c3d4e5"].light == "done"
+
+    # A day later the light goes out
+    topic = subagent_topics._topics["5:a1b2c3d4e5"]
+    topic.light_since -= topic_light.DONE_FOR
+    await subagent_topics.update_subagent_lights(bot)
+    bot.edit_forum_topic.assert_awaited_with(
+        chat_id=5, message_thread_id=99, name="sub-ccbot-Watch job 7"
+    )
+    assert topic.light == "idle"
+
+    # Another bot's poll leaves the topic alone
+    await subagent_topics.update_subagent_lights(_bot(bot_id=8))
+    assert bot.edit_forum_topic.await_count == 2
 
 
 async def test_a_quiet_subagent_counts_as_stopped(topics: MagicMock, tmp_path):
