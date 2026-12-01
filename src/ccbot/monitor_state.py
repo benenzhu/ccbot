@@ -73,6 +73,8 @@ class TrackedSession:
     # first line; those started earlier only from where they were when first
     # seen (what they write after that still shows).
     subagents_since: float = field(default_factory=time.time)
+    # CLI backend owning this session ("claude" or "agy").
+    provider: str = "claude"
 
     def is_replay(self, line_offset: int) -> bool:
         """True if the JSONL line at `line_offset` is replayed history."""
@@ -89,7 +91,7 @@ class TrackedSession:
         Persists resume_offset rather than the read head, so a restart
         re-reads messages that were still waiting to be sent.
         """
-        return {
+        data: dict[str, Any] = {
             "session_id": self.session_id,
             "file_path": self.file_path,
             "last_byte_offset": self.resume_offset,
@@ -98,6 +100,9 @@ class TrackedSession:
             "parent_session_id": self.parent_session_id,
             "subagents_since": self.subagents_since,
         }
+        if self.provider and self.provider != "claude":
+            data["provider"] = self.provider
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "TrackedSession":
@@ -111,6 +116,7 @@ class TrackedSession:
             parent_session_id=data.get("parent_session_id", ""),
             # Older files: subagents started from now on are read in full
             subagents_since=data.get("subagents_since") or time.time(),
+            provider=data.get("provider", "claude") or "claude",
         )
 
 

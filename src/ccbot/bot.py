@@ -85,6 +85,7 @@ from .handlers.callback_data import (
     CB_ASK_UP,
     CB_DIR_CANCEL,
     CB_DIR_CONFIRM,
+    CB_DIR_CONFIRM_AGY,
     CB_DIR_PAGE,
     CB_DIR_SELECT,
     CB_DIR_UP,
@@ -440,6 +441,10 @@ async def btw_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     if not w:
         display = session_manager.get_display_name(wid)
         await safe_reply(update.message, f"❌ Window '{display}' no longer exists.")
+        return
+
+    if session_manager.get_window_provider(wid) == "agy":
+        await safe_reply(update.message, "❌ /btw is not supported for agy sessions.")
         return
 
     display = session_manager.get_display_name(wid)
@@ -820,6 +825,9 @@ async def fork_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
     wid = session_manager.resolve_window_for_thread(user.id, thread_id)
     state = session_manager.get_window_state(wid) if wid else None
+    if state and state.provider == "agy":
+        await safe_reply(update.message, "❌ /fork is not supported for agy sessions.")
+        return
     session_file = session_manager.session_file_for_window(wid) if wid else None
     if not wid or not state or not state.session_id or not session_file:
         await safe_reply(update.message, "❌ No Claude session in this topic to fork.")
@@ -1417,19 +1425,20 @@ async def text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     # Cancel any running bash capture — new message pushes pane content down
     _cancel_bash_capture(user.id, thread_id)
 
-    # Check for pending interactive UI before sending text.
+    # Check for pending interactive UI before sending text (Claude TUI only).
     # This catches UIs (permission prompts, etc.) that status polling might have missed.
-    pane_text = await tmux_manager.capture_pane(w.window_id)
-    if pane_text and is_interactive_ui(pane_text):
-        # UI detected — show it to user, then send text (acts as Enter)
-        logger.info(
-            "Detected pending interactive UI before sending text (user=%d, thread=%s)",
-            user.id,
-            thread_id,
-        )
-        await handle_interactive_ui(context.bot, user.id, wid, thread_id)
-        # Small delay to let UI render in Telegram before text arrives
-        await asyncio.sleep(0.3)
+    if session_manager.get_window_provider(wid) != "agy":
+        pane_text = await tmux_manager.capture_pane(w.window_id)
+        if pane_text and is_interactive_ui(pane_text):
+            # UI detected — show it to user, then send text (acts as Enter)
+            logger.info(
+                "Detected pending interactive UI before sending text (user=%d, thread=%s)",
+                user.id,
+                thread_id,
+            )
+            await handle_interactive_ui(context.bot, user.id, wid, thread_id)
+            # Small delay to let UI render in Telegram before text arrives
+            await asyncio.sleep(0.3)
 
     success, message = await session_manager.send_to_window(wid, text)
     if not success:
@@ -1464,8 +1473,9 @@ async def _launch_session_window(
     resume_file_path: str | None = None,
     replay_history: bool = False,
     fork_session: bool = False,
+    provider: str = "claude",
 ) -> tuple[bool, str, str, str, str | None]:
-    """Start Claude Code in a new tmux window and route the window to its session.
+    """Start Claude Code or agy in a new tmux window and route the window to its session.
 
     Returns (success, message, window_name, window_id, target_session_id);
     target_session_id is the session the window is routed to (a fork's new
@@ -1509,6 +1519,7 @@ async def _launch_session_window(
                 session_id=target_session_id,
                 file_path=target_file_path,
                 last_byte_offset=seed_offset,
+                provider=provider,
             )
         )
         session_monitor.state.save()
@@ -1518,9 +1529,10 @@ async def _launch_session_window(
             # messages the user already has.
             session_monitor.mark_replay(target_session_id)
         logger.info(
-            "Pre-seeded monitor offset=%d for resumed session %s (replay=%s, path=%s)",
+            "Pre-seeded monitor offset=%d for resumed session %s (provider=%s, replay=%s, path=%s)",
             seed_offset,
             target_session_id,
+            provider,
             replay_history,
             target_file_path,
         )
@@ -1529,6 +1541,7 @@ async def _launch_session_window(
         selected_path,
         resume_session_id=resume_session_id,
         fork_session_id=fork_session_id,
+        provider=provider,
     )
     if not success:
         if fork_session_id and session_monitor is not None:
@@ -1537,23 +1550,66 @@ async def _launch_session_window(
             session_monitor.forget_fork_history(fork_session_id)
         return False, message, "", "", None
 
-    # On resume, wire up routing (window_state.session_id + thread binding)
-    # BEFORE waiting for the hook. Otherwise the monitor's poll cycle can
-    # fire between hook write and bind_thread, dispatching replayed history
-    # messages with no active users → silently dropped.
-    if target_session_id:
+    # Persist provider (and resume routing) immediately. For resumed agy
+    # sessions, agy --conversation does not re-fire SessionStart, so register
+    # directly in session_map.json as well.
+    if target_session_id and provider == "agy":
+        session_manager.register_window_session(
+            created_wid,
+            target_session_id,
+            str(selected_path),
+            created_wname,
+            provider="agy",
+            transcript_path=target_file_path or "",
+        )
+    elif target_session_id:
         ws = session_manager.get_window_state(created_wid)
         ws.session_id = target_session_id
         ws.cwd = str(selected_path)
         ws.window_name = created_wname
+        ws.provider = provider
+        session_manager._save_state()
+    elif provider != "claude":
+        ws = session_manager.get_window_state(created_wid)
+        ws.cwd = str(selected_path)
+        ws.window_name = created_wname
+        ws.provider = provider
         session_manager._save_state()
     return True, message, created_wname, created_wid, target_session_id
 
 
+def _is_agy_input_ready(pane_text: str) -> bool:
+    """True when agy's input box (``>`` between ``─`` separators) is on screen."""
+    lines = pane_text.rstrip().split("\n")[-12:]
+    sep = "─" * 20
+    for i, line in enumerate(lines[:-1]):
+        if line.strip().startswith(sep) and lines[i + 1].lstrip().startswith(">"):
+            return any(s.strip().startswith(sep) for s in lines[i + 2 :])
+    return False
+
+
 async def _await_session_start(
-    created_wid: str, target_session_id: str | None, resumed: bool
+    created_wid: str,
+    target_session_id: str | None,
+    resumed: bool,
+    *,
+    provider: str = "claude",
 ) -> None:
     """Wait for the SessionStart hook, keeping the window on its target session."""
+    if provider == "agy":
+        # agy fires SessionStart on the first user message (not on launch) and
+        # does not re-fire on --conversation resume. Wait until its input box
+        # is visible (up to 15s on resume, 10s fresh) before typing pending text.
+        timeout = 15.0 if resumed else 10.0
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            pane = await tmux_manager.capture_pane(created_wid)
+            if pane and _is_agy_input_ready(pane):
+                await asyncio.sleep(0.5)
+                return
+            await asyncio.sleep(0.5)
+        return
+
     # Wait for Claude Code's SessionStart hook to register in session_map.
     # Resume sessions take longer to start (loading session state), so use
     # a longer timeout to avoid silently dropping messages.
@@ -1596,6 +1652,7 @@ async def _create_and_bind_window(
     resume_file_path: str | None = None,
     replay_history: bool = False,
     fork_session: bool = False,
+    provider: str = "claude",
 ) -> None:
     """Create a tmux window, bind it to a topic, and forward pending text.
 
@@ -1637,6 +1694,7 @@ async def _create_and_bind_window(
             resume_file_path=resume_file_path,
             replay_history=replay_history,
             fork_session=fork_session,
+            provider=provider,
         )
     except _SourceUnreadableError:
         await safe_edit(query, "❌ Source session could not be read. Please retry.")
@@ -1644,9 +1702,10 @@ async def _create_and_bind_window(
     fork_session_id = target_session_id if fork_session and resume_session_id else None
     if success:
         logger.info(
-            "Window created: %s (id=%s) at %s (user=%d, thread=%s, resume=%s, fork=%s)",
+            "Window created: %s (id=%s, provider=%s) at %s (user=%d, thread=%s, resume=%s, fork=%s)",
             created_wname,
             created_wid,
+            provider,
             selected_path,
             user.id,
             pending_thread_id,
@@ -1672,7 +1731,10 @@ async def _create_and_bind_window(
                 logger.debug(f"Failed to rename topic: {e}")
 
         await _await_session_start(
-            created_wid, target_session_id, resumed=bool(resume_session_id)
+            created_wid,
+            target_session_id,
+            resumed=bool(resume_session_id),
+            provider=provider,
         )
 
         if pending_thread_id is not None:
@@ -1912,7 +1974,8 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         await safe_edit(query, msg_text, reply_markup=keyboard)
         await query.answer()
 
-    elif data == CB_DIR_CONFIRM:
+    elif data in (CB_DIR_CONFIRM, CB_DIR_CONFIRM_AGY):
+        provider = "agy" if data == CB_DIR_CONFIRM_AGY else "claude"
         default_path = str(Path.cwd())
         selected_path = (
             context.user_data.get(BROWSE_PATH_KEY, default_path)
@@ -1931,28 +1994,37 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if context.user_data is not None:
                 context.user_data.pop("_pending_thread_id", None)
                 context.user_data.pop("_pending_thread_text", None)
+                context.user_data.pop("_selected_provider", None)
             await query.answer("Stale browser (topic mismatch)", show_alert=True)
             return
 
         clear_browse_state(context.user_data)
 
-        # Check for existing sessions in this directory
-        sessions = await session_manager.list_sessions_for_directory(selected_path)
+        # Check for existing sessions in this directory for the chosen provider
+        sessions = await session_manager.list_sessions_for_directory(
+            selected_path, provider=provider
+        )
         if sessions:
             # Show session picker — store state for later
             if context.user_data is not None:
                 context.user_data[STATE_KEY] = STATE_SELECTING_SESSION
                 context.user_data[SESSIONS_KEY] = sessions
                 context.user_data["_selected_path"] = selected_path
+                context.user_data["_selected_provider"] = provider
                 context.user_data.pop(SESSION_CHOICE_KEY, None)
-            text, keyboard = build_session_picker(sessions)
+            text, keyboard = build_session_picker(sessions, provider=provider)
             await safe_edit(query, text, reply_markup=keyboard)
             await query.answer()
             return
 
         # No existing sessions — create new window directly
         await _create_and_bind_window(
-            query, context, user, selected_path, pending_thread_id
+            query,
+            context,
+            user,
+            selected_path,
+            pending_thread_id,
+            provider=provider,
         )
 
     elif data == CB_DIR_CANCEL:
@@ -2034,7 +2106,10 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             # Restore the picker if Telegram could not deliver the next step.
             context.user_data.pop(SESSION_CHOICE_KEY, None)
             context.user_data[STATE_KEY] = STATE_SELECTING_SESSION
-            text, keyboard = build_session_picker(cached_sessions)
+            selected_provider = context.user_data.get("_selected_provider", "claude")
+            text, keyboard = build_session_picker(
+                cached_sessions, provider=selected_provider
+            )
             await safe_edit(query, text, reply_markup=keyboard)
 
     # Second step: explicitly choose transcript delivery for the selected session.
@@ -2064,15 +2139,22 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         if action == "back":
             context.user_data.pop(SESSION_CHOICE_KEY, None)
             context.user_data[STATE_KEY] = STATE_SELECTING_SESSION
-            text, keyboard = build_session_picker(context.user_data[SESSIONS_KEY])
+            selected_provider = context.user_data.get("_selected_provider", "claude")
+            text, keyboard = build_session_picker(
+                context.user_data[SESSIONS_KEY], provider=selected_provider
+            )
             await safe_edit(query, text, reply_markup=keyboard)
             await query.answer()
             return
 
         session = choice["session"]
         selected_path = context.user_data.get("_selected_path", str(Path.cwd()))
+        selected_provider = getattr(session, "provider", None) or context.user_data.get(
+            "_selected_provider", "claude"
+        )
         clear_session_picker_state(context.user_data)
         context.user_data.pop("_selected_path", None)
+        context.user_data.pop("_selected_provider", None)
         if action == "cancel":
             context.user_data.pop("_pending_thread_id", None)
             context.user_data.pop("_pending_thread_text", None)
@@ -2090,6 +2172,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             resume_file_path=session.file_path,
             replay_history=action == "yes",
             fork_session=choice["fork_session"],
+            provider=selected_provider,
         )
 
     elif data == CB_SESSION_NEW:
@@ -2106,11 +2189,24 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             if context.user_data
             else str(Path.cwd())
         )
+        selected_provider = (
+            context.user_data.get("_selected_provider", "claude")
+            if context.user_data
+            else "claude"
+        )
         clear_session_picker_state(context.user_data)
         if context.user_data is not None:
             context.user_data.pop("_selected_path", None)
+            context.user_data.pop("_selected_provider", None)
 
-        await _create_and_bind_window(query, context, user, selected_path, pending_tid)
+        await _create_and_bind_window(
+            query,
+            context,
+            user,
+            selected_path,
+            pending_tid,
+            provider=selected_provider,
+        )
 
     elif data == CB_SESSION_CANCEL:
         pending_tid = (
@@ -2124,6 +2220,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             context.user_data.pop("_pending_thread_id", None)
             context.user_data.pop("_pending_thread_text", None)
             context.user_data.pop("_selected_path", None)
+            context.user_data.pop("_selected_provider", None)
         await safe_edit(query, "Cancelled")
         await query.answer("Cancelled")
 
@@ -2614,9 +2711,11 @@ async def _revive_topics(dead: list[DeadBinding]) -> None:
     and bound first, so the topics work right away; the SessionStart hooks
     are then awaited together.
     """
-    started: list[tuple[str, str | None]] = []
+    started: list[tuple[str, str | None, str]] = []
     for d in dead:
-        file_path = session_manager._locate_session_file(d.session_id, d.cwd)
+        file_path = session_manager._locate_session_file(
+            d.session_id, d.cwd, provider=d.provider
+        )
         if file_path is None:
             logger.warning(
                 "Not resuming topic %d: transcript of %s not found",
@@ -2625,7 +2724,10 @@ async def _revive_topics(dead: list[DeadBinding]) -> None:
             )
             continue
         success, message, _, wid, target_sid = await _launch_session_window(
-            d.cwd, resume_session_id=d.session_id, resume_file_path=str(file_path)
+            d.cwd,
+            resume_session_id=d.session_id,
+            resume_file_path=str(file_path),
+            provider=d.provider,
         )
         if not success:
             logger.warning("Not resuming topic %d: %s", d.thread_id, message)
@@ -2636,15 +2738,19 @@ async def _revive_topics(dead: list[DeadBinding]) -> None:
             d.user_id, d.thread_id, wid, window_name=d.window_name
         )
         logger.info(
-            "Resumed topic %d (%s) in %s: session %s",
+            "Resumed topic %d (%s, provider=%s) in %s: session %s",
             d.thread_id,
             d.window_name,
+            d.provider,
             wid,
             d.session_id,
         )
-        started.append((wid, target_sid))
+        started.append((wid, target_sid, d.provider))
     await asyncio.gather(
-        *(_await_session_start(wid, sid, resumed=True) for wid, sid in started)
+        *(
+            _await_session_start(wid, sid, resumed=True, provider=prov)
+            for wid, sid, prov in started
+        )
     )
 
 

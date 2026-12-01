@@ -1,0 +1,510 @@
+"""Tests for Antigravity CLI (agy) coexistence support."""
+
+import io
+import json
+import shlex
+import sys
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+
+from ccbot import bot, hook
+from ccbot.agy_transcript import (
+    AgyTranscriptParser,
+    agy_transcript_path,
+    get_agy_session,
+    list_agy_sessions_for_directory,
+)
+from ccbot.config import config
+from ccbot.handlers.callback_data import CB_DIR_CONFIRM, CB_DIR_CONFIRM_AGY
+from ccbot.handlers.directory_browser import (
+    build_directory_browser,
+    build_session_picker,
+)
+from ccbot.handlers.status_polling import update_status_message
+from ccbot.session import ClaudeSession, SessionManager
+from ccbot.session_monitor import SessionMonitor
+from ccbot.tmux_manager import TmuxManager
+from ccbot.transcript_parser import TranscriptParser
+
+
+def _write_jsonl(path: Path, entries: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8") as f:
+        for entry in entries:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+
+
+class TestAgyTranscriptParser:
+    def test_cleans_user_input_and_parses_planner_response(self) -> None:
+        entries = [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "created_at": "2026-12-01T02:00:00Z",
+                "content": (
+                    "<USER_REQUEST>\nFix the bug\n</USER_REQUEST>\n"
+                    "<ADDITIONAL_METADATA>\ntime\n</ADDITIONAL_METADATA>\n"
+                    "<USER_SETTINGS_CHANGE>\nmodel\n</USER_SETTINGS_CHANGE>"
+                ),
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "status": "DONE",
+                "created_at": "2026-12-01T02:00:01Z",
+                "thinking": "Let me inspect main.py.",
+                "content": "Looking into it now.",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": "/repo/main.py"}},
+                    {
+                        "name": "edit_file",
+                        "args": {
+                            "Path": "/repo/main.py",
+                            "Target": "x = 1",
+                            "Replacement": "x = 2",
+                        },
+                    },
+                ],
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-01T02:00:02Z",
+                "content": (
+                    "Created At: 2026-12-01T10:00:02+08:00\n"
+                    "Completed At: 2026-12-01T10:00:02+08:00\n"
+                    "1: x = 1"
+                ),
+            },
+            {
+                "step_index": 3,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "created_at": "2026-12-01T02:00:03Z",
+                "content": "Made 1 replacement",
+            },
+        ]
+
+        parsed, remaining = AgyTranscriptParser.parse_entries(entries)
+        assert remaining == {}
+        assert [p.content_type for p in parsed] == [
+            "text",
+            "thinking",
+            "text",
+            "tool_use",
+            "tool_use",
+            "tool_result",
+            "tool_result",
+        ]
+        assert parsed[0].role == "user"
+        assert parsed[0].text == "Fix the bug"
+        assert "Let me inspect main.py." in parsed[1].text
+        assert parsed[2].text == "Looking into it now."
+        # Tool IDs match FIFO
+        assert parsed[3].tool_use_id == "agy:1:0"
+        assert parsed[4].tool_use_id == "agy:1:1"
+        assert parsed[5].tool_use_id == "agy:1:0"
+        assert parsed[6].tool_use_id == "agy:1:1"
+        assert "Read(/repo/main.py)" in parsed[5].text
+        assert "Created At:" not in parsed[5].text
+        # Edit tool result includes unified diff stats
+        assert "Added 1 lines, removed 1 lines" in parsed[6].text
+
+    def test_cross_poll_pending_tool_carry_and_error_result(self) -> None:
+        batch1 = [
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": "false"}}
+                ],
+            }
+        ]
+        parsed1, pending = AgyTranscriptParser.parse_entries(batch1, pending_tools={})
+        assert len(parsed1) == 1
+        assert parsed1[0].content_type == "tool_use"
+        assert "agy:1:0" in pending
+
+        batch2 = [
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "ERROR",
+                "error": "exit status 1",
+                "content": "command failed",
+            },
+            {
+                "step_index": 3,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": "internal notice",
+            },
+            {
+                "step_index": 4,
+                "source": "SYSTEM",
+                "type": "ERROR_MESSAGE",
+                "error": "rate limit exceeded",
+            },
+        ]
+        parsed2, remaining = AgyTranscriptParser.parse_entries(
+            batch2, pending_tools=pending
+        )
+        assert remaining == {}
+        assert [p.content_type for p in parsed2] == ["tool_result", "text"]
+        assert parsed2[0].tool_use_id == "agy:1:0"
+        assert "Error: exit status 1" in parsed2[0].text
+        assert parsed2[1].text == "⚠️ rate limit exceeded"
+
+    def test_unquotes_compact_transcript_args(self) -> None:
+        entries = [
+            {
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": '"/tmp/foo.py"'}}
+                ],
+            }
+        ]
+        parsed, _ = AgyTranscriptParser.parse_entries(entries, pending_tools={})
+        assert "Read(/tmp/foo.py)" in parsed[0].text
+        assert TranscriptParser.EXPANDABLE_QUOTE_START in parsed[0].text
+
+
+class TestAgySessionDiscovery:
+    def test_lists_workspace_sessions_and_skips_internal(self, tmp_path: Path) -> None:
+        ws = (tmp_path / "proj").resolve()
+        ws.mkdir()
+        data_dir = tmp_path / "agy-data"
+        sid_main = "11111111-1111-1111-1111-111111111111"
+        sid_internal = "22222222-2222-2222-2222-222222222222"
+        sid_other = "33333333-3333-3333-3333-333333333333"
+
+        for sid in (sid_main, sid_internal, sid_other):
+            _write_jsonl(
+                data_dir
+                / "brain"
+                / sid
+                / ".system_generated"
+                / "logs"
+                / "transcript_full.jsonl",
+                [{"step_index": 0, "type": "USER_INPUT", "content": "hi"}],
+            )
+
+        meta_file = data_dir / "cache" / "conversation_metadata.json"
+        meta_file.parent.mkdir(parents=True, exist_ok=True)
+        meta_file.write_text(
+            json.dumps(
+                {
+                    "conversations": {
+                        sid_main: {
+                            "is_internal": False,
+                            "summary": {
+                                "ID": sid_main,
+                                "Title": "Main Task",
+                                "Preview": "hello",
+                                "NumSteps": 12,
+                                "WorkspaceURIs": [f"file://{ws}"],
+                                "Internal": False,
+                            },
+                        },
+                        sid_internal: {
+                            "is_internal": True,
+                            "summary": {
+                                "ID": sid_internal,
+                                "Title": "Subagent",
+                                "NumSteps": 5,
+                                "WorkspaceURIs": [f"file://{ws}"],
+                                "Internal": True,
+                            },
+                        },
+                        sid_other: {
+                            "is_internal": False,
+                            "summary": {
+                                "ID": sid_other,
+                                "Title": "Other Workspace",
+                                "NumSteps": 4,
+                                "WorkspaceURIs": ["file:///other/path"],
+                                "Internal": False,
+                            },
+                        },
+                    }
+                }
+            )
+        )
+
+        sessions = list_agy_sessions_for_directory(str(ws), data_dir=data_dir)
+        assert len(sessions) == 1
+        assert sessions[0].session_id == sid_main
+        assert sessions[0].custom_title == "Main Task"
+        assert sessions[0].message_count == 12
+        assert sessions[0].file_path.endswith("transcript_full.jsonl")
+
+        single = get_agy_session(sid_main, str(ws), data_dir=data_dir)
+        assert single is not None
+        assert single.custom_title == "Main Task"
+        assert agy_transcript_path(sid_main, brain_path=data_dir / "brain") == Path(
+            single.file_path
+        )
+
+
+class TestAgyHook:
+    def test_agy_payload_writes_provider_and_outputs_json(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+    ) -> None:
+        monkeypatch.setenv("CCBOT_DIR", str(tmp_path))
+        monkeypatch.setenv("TMUX_PANE", "%9")
+        monkeypatch.setattr(sys, "argv", ["ccbot", "hook"])
+        sid = "550e8400-e29b-41d4-a716-446655440000"
+        tpath = str(tmp_path / "transcript_full.jsonl")
+        payload = {
+            "conversationId": sid,
+            "cwd": str(tmp_path),
+            "hookEventName": "SessionStart",
+            "transcriptPath": tpath,
+        }
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        monkeypatch.setattr(hook, "_runs_under_another_claude", lambda: False)
+        fake_res = MagicMock(stdout="ccbot:@5:myproj\n")
+        monkeypatch.setattr(hook.subprocess, "run", lambda *a, **kw: fake_res)
+
+        hook.hook_main()
+
+        out = capsys.readouterr().out.strip()
+        assert json.loads(out) == {}
+        smap = json.loads((tmp_path / "session_map.json").read_text())
+        assert smap["ccbot:@5"]["session_id"] == sid
+        assert smap["ccbot:@5"]["provider"] == "agy"
+        assert smap["ccbot:@5"]["transcript_path"] == tpath
+        assert isinstance(smap["ccbot:@5"]["started_at"], float)
+
+    def test_agy_payload_still_outputs_json_when_ignored(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys
+    ) -> None:
+        monkeypatch.setenv("CCBOT_DIR", str(tmp_path))
+        monkeypatch.delenv("TMUX_PANE", raising=False)
+        monkeypatch.setattr(sys, "argv", ["ccbot", "hook"])
+        payload = {
+            "conversationId": "550e8400-e29b-41d4-a716-446655440000",
+            "cwd": str(tmp_path),
+            "hookEventName": "SessionStart",
+        }
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        hook.hook_main()
+        assert json.loads(capsys.readouterr().out.strip()) == {}
+        assert not (tmp_path / "session_map.json").exists()
+
+    def test_install_agy_hook_creates_and_repairs(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        hooks_file = tmp_path / "hooks.json"
+        monkeypatch.setattr(hook, "_AGY_HOOKS_FILE", hooks_file)
+        assert hook._install_agy_hook("/usr/local/bin/ccbot hook") == 0
+        data = json.loads(hooks_file.read_text())
+        assert (
+            data["ccbot"]["SessionStart"][0]["command"] == "/usr/local/bin/ccbot hook"
+        )
+        assert hook._is_agy_hook_installed(data, "SessionStart") is True
+
+        # Idempotent second install
+        assert hook._install_agy_hook("/usr/local/bin/ccbot hook") == 0
+
+        # Repair stale path
+        data["ccbot"]["SessionStart"][0]["command"] = "/nonexistent/venv/ccbot hook"
+        hooks_file.write_text(json.dumps(data))
+        assert hook._install_agy_hook("/new/bin/ccbot hook") == 0
+        repaired = json.loads(hooks_file.read_text())
+        assert repaired["ccbot"]["SessionStart"][0]["command"] == "/new/bin/ccbot hook"
+
+
+class TestAgyLaunchAndMonitor:
+    async def test_tmux_create_window_agy_fresh_and_resume(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        mgr = TmuxManager()
+        tmux_session = MagicMock()
+        window = tmux_session.new_window.return_value
+        window.window_id = "@9"
+        monkeypatch.setattr(mgr, "find_window_by_name", AsyncMock(return_value=None))
+        monkeypatch.setattr(mgr, "get_or_create_session", lambda: tmux_session)
+        monkeypatch.setattr(config, "agy_command", "agy --dangerously-skip-permissions")
+
+        ok, _, _, _ = await mgr.create_window(str(tmp_path), provider="agy")
+        assert ok
+        cmd = window.active_pane.send_keys.call_args.args[0]
+        assert shlex.split(cmd) == ["agy", "--dangerously-skip-permissions"]
+
+        ok, _, _, _ = await mgr.create_window(
+            str(tmp_path),
+            resume_session_id="abc-123",
+            provider="agy",
+        )
+        assert ok
+        cmd = window.active_pane.send_keys.call_args.args[0]
+        assert shlex.split(cmd) == [
+            "agy",
+            "--dangerously-skip-permissions",
+            "--conversation",
+            "abc-123",
+        ]
+
+        ok, msg, _, _ = await mgr.create_window(
+            str(tmp_path),
+            resume_session_id="abc-123",
+            fork_session_id="def-456",
+            provider="agy",
+        )
+        assert not ok
+        assert "not supported" in msg.lower()
+
+    async def test_monitor_reads_fresh_agy_session_from_byte_zero(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sid = "550e8400-e29b-41d4-a716-446655440000"
+        transcript = tmp_path / "transcript_full.jsonl"
+        _write_jsonl(
+            transcript,
+            [
+                {
+                    "step_index": 0,
+                    "source": "USER_EXPLICIT",
+                    "type": "USER_INPUT",
+                    "content": "<USER_REQUEST>\nhello agy\n</USER_REQUEST>",
+                },
+                {
+                    "step_index": 1,
+                    "source": "MODEL",
+                    "type": "PLANNER_RESPONSE",
+                    "content": "hi from agy",
+                },
+            ],
+        )
+
+        smap_file = tmp_path / "session_map.json"
+        monkeypatch.setattr(config, "session_map_file", smap_file)
+        monkeypatch.setattr(config, "tmux_session_name", "ccbot")
+
+        monitor = SessionMonitor(
+            projects_path=tmp_path / "empty_claude",
+            state_file=tmp_path / "monitor_state.json",
+        )
+        # Hook fires after monitor started
+        smap_file.write_text(
+            json.dumps(
+                {
+                    "ccbot:@5": {
+                        "session_id": sid,
+                        "cwd": str(tmp_path),
+                        "window_name": "proj",
+                        "provider": "agy",
+                        "transcript_path": str(transcript),
+                        "started_at": time.time() + 1.0,
+                    }
+                }
+            )
+        )
+        monkeypatch.setattr(monitor, "scan_projects", AsyncMock(return_value=[]))
+
+        current_map = await monitor._load_current_session_map()
+        msgs = await monitor.check_for_updates(set(current_map.values()))
+        assert [(m.role, m.text) for m in msgs] == [
+            ("user", "hello agy"),
+            ("assistant", "hi from agy"),
+        ]
+
+    async def test_session_manager_preserves_pending_agy_window_state(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        smap_file = tmp_path / "session_map.json"
+        smap_file.write_text("{}")
+        monkeypatch.setattr(config, "session_map_file", smap_file)
+        monkeypatch.setattr(SessionManager, "_load_state", lambda self: None)
+        monkeypatch.setattr(SessionManager, "_save_state", lambda self: None)
+
+        sm = SessionManager()
+        ws = sm.get_window_state("@8")
+        ws.provider = "agy"
+        ws.cwd = str(tmp_path)
+        sm.bind_thread(100, 42, "@8", window_name="proj")
+
+        await sm.load_session_map()
+        assert "@8" in sm.window_states
+        assert sm.get_window_provider("@8") == "agy"
+
+
+class TestAgyUIAndGuards:
+    def test_directory_browser_offers_claude_and_agy(self, tmp_path: Path) -> None:
+        _, keyboard, _ = build_directory_browser(str(tmp_path))
+        callbacks = [
+            btn.callback_data for row in keyboard.inline_keyboard for btn in row
+        ]
+        assert CB_DIR_CONFIRM in callbacks
+        assert CB_DIR_CONFIRM_AGY in callbacks
+
+    def test_session_picker_for_agy_hides_fork_buttons(self) -> None:
+        s = ClaudeSession("sid-1", "Summary", 5, "/tmp/t.jsonl", provider="agy")
+        text, keyboard = build_session_picker([s], provider="agy")
+        assert "agy" in text
+        callbacks = [
+            btn.callback_data for row in keyboard.inline_keyboard for btn in row
+        ]
+        assert not any(c and c.startswith("rs:fork:") for c in callbacks)
+
+    async def test_status_polling_skips_agy_window(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sm = MagicMock()
+        sm.get_window_provider.return_value = "agy"
+        tm = MagicMock()
+        tm.find_window_by_id = AsyncMock(return_value=MagicMock(window_id="@9"))
+        tm.capture_pane = AsyncMock()
+        with (
+            patch("ccbot.handlers.status_polling.session_manager", sm),
+            patch("ccbot.handlers.status_polling.tmux_manager", tm),
+        ):
+            await update_status_message(MagicMock(), 100, "@9", thread_id=42)
+        tm.capture_pane.assert_not_awaited()
+
+    async def test_fork_and_btw_reject_agy_sessions(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        sm = MagicMock()
+        sm.resolve_window_for_thread.return_value = "@9"
+        sm.get_window_provider.return_value = "agy"
+        sm.get_window_state.return_value = MagicMock(
+            provider="agy", session_id="sid", cwd="/tmp"
+        )
+        tm = MagicMock()
+        tm.find_window_by_id = AsyncMock(return_value=MagicMock(window_id="@9"))
+        reply = AsyncMock()
+
+        update = MagicMock()
+        update.effective_user.id = 12345
+        update.effective_chat = None
+        update.message.text = "/fork newname"
+        context = MagicMock()
+
+        with (
+            patch.object(bot, "is_user_allowed", return_value=True),
+            patch.object(bot, "_get_thread_id", return_value=42),
+            patch.object(bot, "session_manager", sm),
+            patch.object(bot, "tmux_manager", tm),
+            patch.object(bot, "safe_reply", reply),
+        ):
+            await bot.fork_command(update, context)
+            assert "not supported for agy" in reply.call_args.args[1]
+
+            reply.reset_mock()
+            update.message.text = "/btw quick question"
+            await bot.btw_command(update, context)
+            assert "not supported for agy" in reply.call_args.args[1]

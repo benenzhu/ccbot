@@ -22,9 +22,11 @@ Key methods for thread binding access:
 """
 
 import asyncio
+import fcntl
 import json
 import logging
 import re
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +34,12 @@ from typing import Any
 
 import aiofiles
 
+from .agy_transcript import (
+    AgyTranscriptParser,
+    agy_transcript_path,
+    get_agy_session,
+    list_agy_sessions_for_directory,
+)
 from .config import config
 from .tmux_manager import tmux_manager
 from .transcript_parser import TranscriptParser
@@ -49,6 +57,7 @@ class DeadBinding:
     window_name: str
     session_id: str
     cwd: str
+    provider: str = "claude"
 
 
 @dataclass
@@ -56,14 +65,18 @@ class WindowState:
     """Persistent state for a tmux window.
 
     Attributes:
-        session_id: Associated Claude session ID (empty if not yet detected)
+        session_id: Associated session ID (empty if not yet detected)
         cwd: Working directory for direct file path construction
         window_name: Display name of the window
+        provider: Agent CLI backend ("claude" or "agy")
+        transcript_path: Optional explicit transcript path (e.g. from agy hook)
     """
 
     session_id: str = ""
     cwd: str = ""
     window_name: str = ""
+    provider: str = "claude"
+    transcript_path: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -72,6 +85,10 @@ class WindowState:
         }
         if self.window_name:
             d["window_name"] = self.window_name
+        if self.provider and self.provider != "claude":
+            d["provider"] = self.provider
+        if self.transcript_path:
+            d["transcript_path"] = self.transcript_path
         return d
 
     @classmethod
@@ -80,18 +97,21 @@ class WindowState:
             session_id=data.get("session_id", ""),
             cwd=data.get("cwd", ""),
             window_name=data.get("window_name", ""),
+            provider=data.get("provider", "claude") or "claude",
+            transcript_path=data.get("transcript_path", ""),
         )
 
 
 @dataclass
 class ClaudeSession:
-    """Information about a Claude Code session."""
+    """Information about a Claude Code or agy session."""
 
     session_id: str
     summary: str
     message_count: int
     file_path: str
     custom_title: str = ""
+    provider: str = "claude"
 
     @property
     def display_name(self) -> str:
@@ -306,7 +326,12 @@ class SessionManager:
                             if ws and ws.session_id and ws.cwd:
                                 dead.append(
                                     DeadBinding(
-                                        uid, tid, display, ws.session_id, ws.cwd
+                                        uid,
+                                        tid,
+                                        display,
+                                        ws.session_id,
+                                        ws.cwd,
+                                        provider=ws.provider,
                                     )
                                 )
                 else:
@@ -578,18 +603,30 @@ class SessionManager:
             new_sid = info.get("session_id", "")
             new_cwd = info.get("cwd", "")
             new_wname = info.get("window_name", "")
+            new_provider = info.get("provider", "") or ""
+            new_tpath = info.get("transcript_path", "") or ""
             if not new_sid:
                 continue
             state = self.get_window_state(window_id)
-            if state.session_id != new_sid or state.cwd != new_cwd:
+            if (
+                state.session_id != new_sid
+                or state.cwd != new_cwd
+                or (new_provider and state.provider != new_provider)
+                or (new_tpath and state.transcript_path != new_tpath)
+            ):
                 logger.info(
-                    "Session map: window_id %s updated sid=%s, cwd=%s",
+                    "Session map: window_id %s updated sid=%s, cwd=%s, provider=%s",
                     window_id,
                     new_sid,
                     new_cwd,
+                    new_provider or state.provider,
                 )
                 state.session_id = new_sid
                 state.cwd = new_cwd
+                if new_provider:
+                    state.provider = new_provider
+                if new_tpath:
+                    state.transcript_path = new_tpath
                 changed = True
             # Name a window we have no name for yet
             if new_wname and window_id not in self.window_display_names:
@@ -598,7 +635,23 @@ class SessionManager:
                 changed = True
 
         # Clean up window_states entries not in current session_map.
-        stale_wids = [w for w in self.window_states if w and w not in valid_wids]
+        # Keep bound agy windows waiting for their first message's SessionStart hook.
+        bound_wids = {
+            wid
+            for bindings in self.thread_bindings.values()
+            for wid in bindings.values()
+        }
+        stale_wids = [
+            w
+            for w in self.window_states
+            if w
+            and w not in valid_wids
+            and not (
+                w in bound_wids
+                and self.window_states[w].provider == "agy"
+                and not self.window_states[w].session_id
+            )
+        ]
         for wid in stale_wids:
             logger.info("Removing stale window_state: %s", wid)
             del self.window_states[wid]
@@ -606,6 +659,62 @@ class SessionManager:
 
         if changed:
             self._save_state()
+
+    def register_window_session(
+        self,
+        window_id: str,
+        session_id: str,
+        cwd: str,
+        window_name: str,
+        *,
+        provider: str = "claude",
+        transcript_path: str = "",
+    ) -> None:
+        """Register a window↔session mapping in session_map.json and window_states.
+
+        Used when resuming a provider whose SessionStart hook does not re-fire
+        on resume (e.g. ``agy --conversation``), so the monitor picks up the
+        session immediately.
+        """
+        key = f"{config.tmux_session_name}:{window_id}"
+        map_file = config.session_map_file
+        map_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = map_file.with_suffix(".lock")
+        try:
+            with open(lock_path, "w") as lock_f:
+                fcntl.flock(lock_f, fcntl.LOCK_EX)
+                try:
+                    session_map: dict[str, dict[str, Any]] = {}
+                    if map_file.exists():
+                        try:
+                            session_map = json.loads(map_file.read_text())
+                        except (json.JSONDecodeError, OSError):
+                            session_map = {}
+                    entry: dict[str, Any] = {
+                        "session_id": session_id,
+                        "cwd": cwd,
+                        "window_name": window_name,
+                        "provider": provider,
+                        "started_at": time.time(),
+                    }
+                    if transcript_path:
+                        entry["transcript_path"] = transcript_path
+                    session_map[key] = entry
+                    atomic_write_json(map_file, session_map)
+                finally:
+                    fcntl.flock(lock_f, fcntl.LOCK_UN)
+        except OSError as e:
+            logger.error("Failed to register session_map entry for %s: %s", key, e)
+
+        state = self.get_window_state(window_id)
+        state.session_id = session_id
+        state.cwd = cwd
+        state.provider = provider
+        if window_name:
+            state.window_name = window_name
+        if transcript_path:
+            state.transcript_path = transcript_path
+        self._save_state()
 
     # --- Window state management ---
 
@@ -615,10 +724,16 @@ class SessionManager:
             self.window_states[window_id] = WindowState()
         return self.window_states[window_id]
 
+    def get_window_provider(self, window_id: str) -> str:
+        """Return the agent CLI provider for a window ("claude" or "agy")."""
+        ws = self.window_states.get(window_id)
+        return (ws.provider or "claude") if ws else "claude"
+
     def clear_window_session(self, window_id: str) -> None:
         """Clear session association for a window (e.g., after /clear command)."""
         state = self.get_window_state(window_id)
         state.session_id = ""
+        state.transcript_path = ""
         self._save_state()
         logger.info("Cleared session for window_id %s", window_id)
 
@@ -638,8 +753,21 @@ class SessionManager:
         encoded_cwd = self._encode_cwd(cwd)
         return config.claude_projects_path / encoded_cwd / f"{session_id}.jsonl"
 
-    def _locate_session_file(self, session_id: str, cwd: str) -> Path | None:
-        """Path of a session's transcript: under its cwd's project, else anywhere."""
+    def _locate_session_file(
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        provider: str = "claude",
+        transcript_path: str = "",
+    ) -> Path | None:
+        """Path of a session's transcript for Claude or agy."""
+        if transcript_path:
+            p = Path(transcript_path)
+            if p.exists():
+                return p
+        if provider == "agy":
+            return agy_transcript_path(session_id)
         file_path = self._build_session_file_path(session_id, cwd)
         if file_path and file_path.exists():
             return file_path
@@ -651,14 +779,34 @@ class SessionManager:
         return None
 
     async def _get_session_direct(
-        self, session_id: str, cwd: str
+        self,
+        session_id: str,
+        cwd: str,
+        *,
+        provider: str = "claude",
+        transcript_path: str = "",
     ) -> ClaudeSession | None:
         """Get a ClaudeSession directly from session_id and cwd (no scanning).
 
         Reads the whole transcript (title, summary, message count) — tens of
         MB for a long session, so hot paths use session_file_for_window.
         """
-        file_path = self._locate_session_file(session_id, cwd)
+        if provider == "agy":
+            meta = await asyncio.to_thread(get_agy_session, session_id, cwd)
+            if meta is None:
+                return None
+            return ClaudeSession(
+                session_id=meta.session_id,
+                summary=meta.summary,
+                message_count=meta.message_count,
+                file_path=transcript_path or meta.file_path,
+                custom_title=meta.custom_title,
+                provider="agy",
+            )
+
+        file_path = self._locate_session_file(
+            session_id, cwd, provider=provider, transcript_path=transcript_path
+        )
         if file_path is None:
             return None
 
@@ -709,19 +857,34 @@ class SessionManager:
             message_count=message_count,
             file_path=str(file_path),
             custom_title=custom_title,
+            provider="claude",
         )
 
     # --- Directory session listing ---
 
-    async def list_sessions_for_directory(self, cwd: str) -> list[ClaudeSession]:
-        """List existing Claude sessions for a directory.
-
-        Encodes the cwd path to find the project directory under
-        ~/.claude/projects/{encoded_cwd}/, globs *.jsonl files, and
-        extracts summary info from each.
+    async def list_sessions_for_directory(
+        self, cwd: str, *, provider: str = "claude"
+    ) -> list[ClaudeSession]:
+        """List existing sessions for a directory and provider.
 
         Returns a list sorted by mtime (most recent first), capped at 10.
         """
+        if provider == "agy":
+            agy_metas = await asyncio.to_thread(
+                list_agy_sessions_for_directory, cwd, limit=10
+            )
+            return [
+                ClaudeSession(
+                    session_id=m.session_id,
+                    summary=m.summary,
+                    message_count=m.message_count,
+                    file_path=m.file_path,
+                    custom_title=m.custom_title,
+                    provider="agy",
+                )
+                for m in agy_metas
+            ]
+
         encoded_cwd = self._encode_cwd(cwd)
         project_dir = config.claude_projects_path / encoded_cwd
         if not project_dir.is_dir():
@@ -750,7 +913,7 @@ class SessionManager:
     # --- Window → Session resolution ---
 
     async def resolve_session_for_window(self, window_id: str) -> ClaudeSession | None:
-        """Resolve a tmux window to the best matching Claude session.
+        """Resolve a tmux window to the best matching session.
 
         Uses persisted session_id + cwd to construct file path directly.
         Returns None if no session is associated with this window.
@@ -760,19 +923,26 @@ class SessionManager:
         if not state.session_id or not state.cwd:
             return None
 
-        session = await self._get_session_direct(state.session_id, state.cwd)
+        session = await self._get_session_direct(
+            state.session_id,
+            state.cwd,
+            provider=state.provider,
+            transcript_path=state.transcript_path,
+        )
         if session:
             return session
 
         # File no longer exists, clear state
         logger.warning(
-            "Session file no longer exists for window_id %s (sid=%s, cwd=%s)",
+            "Session file no longer exists for window_id %s (sid=%s, cwd=%s, provider=%s)",
             window_id,
             state.session_id,
             state.cwd,
+            state.provider,
         )
         state.session_id = ""
         state.cwd = ""
+        state.transcript_path = ""
         self._save_state()
         return None
 
@@ -785,7 +955,12 @@ class SessionManager:
         state = self.get_window_state(window_id)
         if not state.session_id or not state.cwd:
             return None
-        return self._locate_session_file(state.session_id, state.cwd)
+        return self._locate_session_file(
+            state.session_id,
+            state.cwd,
+            provider=state.provider,
+            transcript_path=state.transcript_path,
+        )
 
     # --- User window offset management ---
 
@@ -956,7 +1131,10 @@ class SessionManager:
             logger.error("Error reading session file %s: %s", file_path, e)
             return [], 0
 
-        parsed_entries, _ = TranscriptParser.parse_entries(entries)
+        if session.provider == "agy":
+            parsed_entries, _ = AgyTranscriptParser.parse_entries(entries)
+        else:
+            parsed_entries, _ = TranscriptParser.parse_entries(entries)
         all_messages = [
             {
                 "role": e.role,

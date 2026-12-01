@@ -86,6 +86,18 @@ class Config:
         # Claude command to run in new windows
         self.claude_command = os.getenv("CLAUDE_COMMAND", "claude")
 
+        # Antigravity CLI (agy) command and data directory
+        self.agy_command = os.getenv(
+            "AGY_COMMAND", "agy --dangerously-skip-permissions"
+        )
+        agy_data_dir = os.getenv("AGY_DATA_DIR")
+        if agy_data_dir:
+            self.agy_data_dir = Path(agy_data_dir)
+        else:
+            self.agy_data_dir = Path.home() / ".gemini" / "antigravity-cli"
+        self.agy_brain_path = self.agy_data_dir / "brain"
+        self.agy_cache_path = self.agy_data_dir / "cache"
+
         # All state files live under config_dir
         self.state_file = self.config_dir / "state.json"
         self.session_map_file = self.config_dir / "session_map.json"

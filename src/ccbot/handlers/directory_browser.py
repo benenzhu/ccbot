@@ -24,6 +24,7 @@ from ..session import ClaudeSession
 from .callback_data import (
     CB_DIR_CANCEL,
     CB_DIR_CONFIRM,
+    CB_DIR_CONFIRM_AGY,
     CB_DIR_PAGE,
     CB_DIR_SELECT,
     CB_DIR_UP,
@@ -180,19 +181,31 @@ def build_directory_browser(
             )
         buttons.append(nav)
 
+    buttons.append(
+        [
+            InlineKeyboardButton("🤖 Claude", callback_data=CB_DIR_CONFIRM),
+            InlineKeyboardButton("🌀 agy", callback_data=CB_DIR_CONFIRM_AGY),
+        ]
+    )
+
     action_row: list[InlineKeyboardButton] = []
     # Allow going up unless at filesystem root
     if path != path.parent:
         action_row.append(InlineKeyboardButton("..", callback_data=CB_DIR_UP))
-    action_row.append(InlineKeyboardButton("Select", callback_data=CB_DIR_CONFIRM))
     action_row.append(InlineKeyboardButton("Cancel", callback_data=CB_DIR_CANCEL))
     buttons.append(action_row)
 
     display_path = str(path).replace(str(Path.home()), "~")
     if not subdirs:
-        text = f"*Select Working Directory*\n\nCurrent: `{display_path}`\n\n_(No subdirectories)_"
+        text = (
+            f"*Select Working Directory*\n\nCurrent: `{display_path}`\n\n"
+            "_(No subdirectories)_\n\nChoose Claude or agy to start here."
+        )
     else:
-        text = f"*Select Working Directory*\n\nCurrent: `{display_path}`\n\nTap a folder to enter, or select current directory"
+        text = (
+            f"*Select Working Directory*\n\nCurrent: `{display_path}`\n\n"
+            "Tap a folder to enter, or choose Claude / agy for current directory"
+        )
 
     return text, InlineKeyboardMarkup(buttons), subdirs
 
@@ -218,18 +231,27 @@ def _relative_time(file_path: str) -> str:
 
 def build_session_picker(
     sessions: list[ClaudeSession],
+    *,
+    provider: str = "claude",
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Build session picker UI for resuming or forking a Claude session.
+    """Build session picker UI for resuming or forking a session.
 
     Args:
         sessions: List of ClaudeSession objects (sorted by recency).
+        provider: Agent CLI backend ("claude" or "agy").
 
     Returns: (text, keyboard).
     """
-    lines = [
-        "*Resume or Fork Session?*\n",
-        "Resume to continue a session, or Fork to branch into a new session.\n",
-    ]
+    if provider == "agy":
+        lines = [
+            "*Resume agy Session?*\n",
+            "Resume an existing agy conversation, or start a new one.\n",
+        ]
+    else:
+        lines = [
+            "*Resume or Fork Session?*\n",
+            "Resume to continue a session, or Fork to branch into a new session.\n",
+        ]
     for i, s in enumerate(sessions):
         name = " ".join(s.display_name.split()).replace("`", "′")
         name = name[:40] + "…" if len(name) > 40 else name
@@ -241,20 +263,23 @@ def build_session_picker(
     for i, s in enumerate(sessions):
         label = " ".join(s.display_name.split())
         label = label[:18] + "…" if len(label) > 18 else label
-        buttons.append(
-            [
-                InlineKeyboardButton(
-                    f"▶ {i + 1}. {label}", callback_data=f"{CB_SESSION_SELECT}{i}"
-                ),
+        row = [
+            InlineKeyboardButton(
+                f"▶ {i + 1}. {label}", callback_data=f"{CB_SESSION_SELECT}{i}"
+            )
+        ]
+        if provider != "agy":
+            row.append(
                 InlineKeyboardButton(
                     f"⑂ Fork {i + 1}", callback_data=f"{CB_SESSION_FORK}{i}"
-                ),
-            ]
-        )
+                )
+            )
+        buttons.append(row)
 
+    new_label = "➕ New agy Session" if provider == "agy" else "➕ New Session"
     buttons.append(
         [
-            InlineKeyboardButton("➕ New Session", callback_data=CB_SESSION_NEW),
+            InlineKeyboardButton(new_label, callback_data=CB_SESSION_NEW),
             InlineKeyboardButton("Cancel", callback_data=CB_SESSION_CANCEL),
         ]
     )
@@ -270,12 +295,13 @@ def build_session_replay_prompt(
     name = " ".join(session.display_name.split()).replace("`", "′")
     name = name[:80] + "…" if len(name) > 80 else name
     action = "Fork" if fork_session else "Resume"
+    agent = "agy" if session.provider == "agy" else "Claude"
     text = (
         f"*{action} session*\n\nSelected: `{name}`\n\n"
         "Send this session's previous transcript to this topic?\n"
-        "Claude keeps the conversation context either way.\n\n"
+        f"{agent} keeps the conversation context either way.\n\n"
         "Sending the transcript skips your pending message; choosing only new "
-        "messages sends it to Claude."
+        f"messages sends it to {agent}."
     )
     prefix = f"{CB_SESSION_REPLAY}:{token}:"
     keyboard = InlineKeyboardMarkup(

@@ -20,6 +20,7 @@ CB_HISTORY_NEXT = "hn:"  # history page newer
 CB_DIR_SELECT = "db:sel:"
 CB_DIR_UP = "db:up"
 CB_DIR_CONFIRM = "db:confirm"
+CB_DIR_CONFIRM_AGY = "db:confirm:agy"
 CB_DIR_CANCEL = "db:cancel"
 CB_DIR_PAGE = "db:page:"
 

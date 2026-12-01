@@ -137,6 +137,7 @@ async def test_session_selection_routes_action(tmp_path, fork, stale, replay):
             resume_file_path="source.jsonl",
             replay_history=replay,
             fork_session=fork,
+            provider="claude",
         )
         assert SESSIONS_KEY not in context.user_data
         assert SESSION_CHOICE_KEY not in context.user_data
@@ -282,7 +283,11 @@ async def test_fork_binds_new_id_and_preserves_source(
     target_id = "c0d4a4d3-2308-497a-8ea2-c742bb5b1ab9"
 
     async def create(*_args, **kwargs):
-        assert kwargs == {"resume_session_id": "source", "fork_session_id": target_id}
+        assert kwargs == {
+            "resume_session_id": "source",
+            "fork_session_id": target_id,
+            "provider": "claude",
+        }
         tracked = monitor.state.get_session(target_id)
         assert tracked is not None and tracked.last_byte_offset == 0
         assert Path(tracked.file_path).name == f"{target_id}.jsonl"

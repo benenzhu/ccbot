@@ -1,13 +1,14 @@
-"""Hook subcommand for Claude Code session tracking.
+"""Hook subcommand for Claude Code and Antigravity CLI (agy) session tracking.
 
-Called by Claude Code's SessionStart hook to maintain a window↔session
-mapping in <CCBOT_DIR>/session_map.json. Also provides `--install` to
-auto-configure the hook in ~/.claude/settings.json.
+Called by Claude Code's or Antigravity CLI's SessionStart hook to maintain a
+window↔session mapping in <CCBOT_DIR>/session_map.json. Also provides
+`--install` to auto-configure the hook in ~/.claude/settings.json and
+~/.gemini/config/hooks.json.
 
-A claude that the window's claude started itself (a `claude -p` helper, a
-probe in its scratchpad) inherits the pane's TMUX_PANE; its SessionStart is
-ignored (_runs_under_another_claude), or it would take the window over and
-ccbot would follow the helper's transcript instead of the window's.
+A nested agent that the window's agent started itself (a `claude -p` or
+`agy -p` helper, a probe in its scratchpad) inherits the pane's TMUX_PANE;
+its SessionStart is ignored (_runs_under_another_claude), or it would take
+the window over and ccbot would follow the helper's transcript instead.
 
 This module must NOT import config.py (which requires TELEGRAM_BOT_TOKEN),
 since hooks run inside tmux panes where bot env vars are not set.
@@ -25,7 +26,9 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +36,8 @@ logger = logging.getLogger(__name__)
 _UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 
 _CLAUDE_SETTINGS_FILE = Path.home() / ".claude" / "settings.json"
+_AGY_HOOKS_FILE = Path.home() / ".gemini" / "config" / "hooks.json"
+_AGY_HOOK_NAME = "ccbot"
 
 # The hook command suffix for detection
 _HOOK_COMMAND_SUFFIX = "ccbot hook"
@@ -44,16 +49,18 @@ _PROC = Path("/proc")
 
 
 def _is_claude(proc_dir: Path) -> bool:
-    """The process is Claude Code: the native binary, or node running its CLI."""
+    """The process is Claude Code or agy: native binary, or node running Claude."""
     try:
-        if (proc_dir / "comm").read_text().strip() == "claude":
+        comm = (proc_dir / "comm").read_text().strip()
+        if comm in ("claude", "agy", "antigravity"):
             return True
         argv = (proc_dir / "cmdline").read_bytes().split(b"\0")
     except OSError:
         return False
-    # node /usr/bin/claude, node .../@anthropic-ai/claude-code/cli.js
+    # node /usr/bin/claude, node .../@anthropic-ai/claude-code/cli.js, or agy
     return any(
-        Path(arg.decode(errors="replace")).name == "claude" or b"claude-code/" in arg
+        Path(arg.decode(errors="replace")).name in ("claude", "agy", "antigravity")
+        or b"claude-code/" in arg
         for arg in argv[:2]
     )
 
@@ -160,10 +167,108 @@ def _repair_stale_hooks(settings: dict, hook_command: str) -> list[str]:
     return repaired
 
 
-def _install_hook() -> int:
-    """Install the ccbot hook into Claude's settings.json.
+def _is_agy_hook_installed(hooks_data: dict[str, Any], event: str) -> bool:
+    """Check if ccbot hook is already installed in agy's hooks.json."""
+    for entry in hooks_data.values():
+        if not isinstance(entry, dict):
+            continue
+        if entry.get("enabled") is False:
+            continue
+        handlers = entry.get(event, [])
+        if not isinstance(handlers, list):
+            continue
+        for h in handlers:
+            if not isinstance(h, dict):
+                continue
+            cmd = h.get("command", "")
+            if cmd == _HOOK_COMMAND_SUFFIX or cmd.endswith("/" + _HOOK_COMMAND_SUFFIX):
+                return True
+    return False
 
-    Also repairs an existing entry whose ccbot executable path is gone.
+
+def _repair_stale_agy_hooks(hooks_data: dict[str, Any], hook_command: str) -> list[str]:
+    """Rewrite agy hook entries whose ccbot executable path no longer exists."""
+    repaired: list[str] = []
+    for entry in hooks_data.values():
+        if not isinstance(entry, dict):
+            continue
+        for event in _HOOK_EVENTS:
+            handlers = entry.get(event, [])
+            if not isinstance(handlers, list):
+                continue
+            for h in handlers:
+                if not isinstance(h, dict):
+                    continue
+                cmd = h.get("command", "")
+                if not cmd.endswith("/" + _HOOK_COMMAND_SUFFIX):
+                    continue
+                exe = cmd[: -len(" hook")]
+                if Path(exe).exists() or cmd == hook_command:
+                    continue
+                h["command"] = hook_command
+                repaired.append(cmd)
+    return repaired
+
+
+def _install_agy_hook(hook_command: str) -> int:
+    """Install the ccbot hook into Antigravity CLI's ~/.gemini/config/hooks.json."""
+    hooks_file = _AGY_HOOKS_FILE
+    hooks_file.parent.mkdir(parents=True, exist_ok=True)
+
+    hooks_data: dict[str, Any] = {}
+    if hooks_file.exists():
+        try:
+            loaded = json.loads(hooks_file.read_text())
+            if isinstance(loaded, dict):
+                hooks_data = loaded
+        except (json.JSONDecodeError, OSError) as e:
+            logger.error("Error reading %s: %s", hooks_file, e)
+            print(f"Error reading {hooks_file}: {e}", file=sys.stderr)
+            return 1
+
+    repaired = _repair_stale_agy_hooks(hooks_data, hook_command)
+    for old_cmd in repaired:
+        logger.info("Repaired stale agy hook command: %s -> %s", old_cmd, hook_command)
+        print(f"Repaired stale agy hook: {old_cmd} -> {hook_command}")
+
+    missing_events = [
+        e for e in _HOOK_EVENTS if not _is_agy_hook_installed(hooks_data, e)
+    ]
+    if not missing_events and not repaired:
+        logger.info("agy hook already installed in %s", hooks_file)
+        print(f"agy hook already installed in {hooks_file}")
+        return 0
+
+    hook_config = {"type": "command", "command": hook_command, "timeout": 5}
+    ccbot_entry = hooks_data.get(_AGY_HOOK_NAME)
+    if not isinstance(ccbot_entry, dict):
+        ccbot_entry = {}
+        hooks_data[_AGY_HOOK_NAME] = ccbot_entry
+    for event in missing_events:
+        handlers = ccbot_entry.get(event)
+        if not isinstance(handlers, list):
+            handlers = []
+            ccbot_entry[event] = handlers
+        handlers.append(dict(hook_config))
+
+    try:
+        hooks_file.write_text(
+            json.dumps(hooks_data, indent=2, ensure_ascii=False) + "\n"
+        )
+    except OSError as e:
+        logger.error("Error writing %s: %s", hooks_file, e)
+        print(f"Error writing {hooks_file}: {e}", file=sys.stderr)
+        return 1
+
+    logger.info("agy hook installed successfully in %s", hooks_file)
+    print(f"agy hook installed successfully in {hooks_file}")
+    return 0
+
+
+def _install_hook() -> int:
+    """Install the ccbot hook into Claude's settings.json and agy's hooks.json.
+
+    Also repairs existing entries whose ccbot executable path is gone.
     Returns 0 on success, 1 on error.
     """
     settings_file = _CLAUDE_SETTINGS_FILE
@@ -194,72 +299,54 @@ def _install_hook() -> int:
     if not missing_events and not repaired:
         logger.info("Hook already installed in %s", settings_file)
         print(f"Hook already installed in {settings_file}")
-        return 0
+    else:
+        hook_config = {"type": "command", "command": hook_command, "timeout": 5}
+        if missing_events:
+            logger.info(
+                "Installing hook command: %s (events: %s)", hook_command, missing_events
+            )
 
-    hook_config = {"type": "command", "command": hook_command, "timeout": 5}
-    if missing_events:
-        logger.info(
-            "Installing hook command: %s (events: %s)", hook_command, missing_events
-        )
+        if "hooks" not in settings:
+            settings["hooks"] = {}
+        for event in missing_events:
+            if event not in settings["hooks"]:
+                settings["hooks"][event] = []
+            settings["hooks"][event].append({"hooks": [dict(hook_config)]})
 
-    if "hooks" not in settings:
-        settings["hooks"] = {}
-    for event in missing_events:
-        if event not in settings["hooks"]:
-            settings["hooks"][event] = []
-        settings["hooks"][event].append({"hooks": [dict(hook_config)]})
+        # Write back
+        try:
+            settings_file.write_text(
+                json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+            )
+        except OSError as e:
+            logger.error("Error writing %s: %s", settings_file, e)
+            print(f"Error writing {settings_file}: {e}", file=sys.stderr)
+            return 1
 
-    # Write back
-    try:
-        settings_file.write_text(
-            json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
-        )
-    except OSError as e:
-        logger.error("Error writing %s: %s", settings_file, e)
-        print(f"Error writing {settings_file}: {e}", file=sys.stderr)
-        return 1
+        logger.info("Hook installed successfully in %s", settings_file)
+        print(f"Hook installed successfully in {settings_file}")
 
-    logger.info("Hook installed successfully in %s", settings_file)
-    print(f"Hook installed successfully in {settings_file}")
-    return 0
+    return _install_agy_hook(hook_command)
 
 
-def hook_main() -> None:
-    """Process a Claude Code hook event from stdin, or install the hook."""
-    # Configure logging for the hook subprocess (main.py logging doesn't apply here)
-    logging.basicConfig(
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        level=logging.DEBUG,
-        stream=sys.stderr,
-    )
-
-    parser = argparse.ArgumentParser(
-        prog="ccbot hook",
-        description="Claude Code session tracking hook",
-    )
-    parser.add_argument(
-        "--install",
-        action="store_true",
-        help="Install the hook into ~/.claude/settings.json",
-    )
-    # Parse only known args to avoid conflicts with stdin JSON
-    args, _ = parser.parse_known_args(sys.argv[2:])
-
-    if args.install:
-        logger.info("Hook install requested")
-        sys.exit(_install_hook())
-
-    # Normal hook processing: read JSON from stdin
-    logger.debug("Processing hook event from stdin")
-    try:
-        payload = json.load(sys.stdin)
-    except (json.JSONDecodeError, ValueError) as e:
-        logger.warning("Failed to parse stdin JSON: %s", e)
-        return
-
-    session_id = payload.get("session_id", "")
-    cwd = payload.get("cwd", "")
-    event = payload.get("hook_event_name", "")
+def _process_hook_payload(payload: dict[str, Any], *, is_agy: bool) -> None:
+    """Validate and record a SessionStart hook payload in session_map.json."""
+    if is_agy:
+        session_id = str(payload.get("conversationId", "") or "")
+        cwd = str(payload.get("cwd", "") or "")
+        if not cwd:
+            ws_paths = payload.get("workspacePaths")
+            if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str):
+                cwd = ws_paths[0]
+        event = str(payload.get("hookEventName", "") or "")
+        transcript_path = str(payload.get("transcriptPath", "") or "")
+        provider = "agy"
+    else:
+        session_id = str(payload.get("session_id", "") or "")
+        cwd = str(payload.get("cwd", "") or "")
+        event = str(payload.get("hook_event_name", "") or "")
+        transcript_path = ""
+        provider = "claude"
 
     if not session_id or not event:
         logger.debug("Empty session_id or event, ignoring")
@@ -281,8 +368,9 @@ def hook_main() -> None:
 
     if _runs_under_another_claude():
         logger.info(
-            "Ignoring SessionStart of a claude started by another one "
-            "(session_id=%s, cwd=%s): the window keeps its session",
+            "Ignoring SessionStart of an agent started by another one "
+            "(provider=%s, session_id=%s, cwd=%s): the window keeps its session",
+            provider,
             session_id,
             cwd,
         )
@@ -323,8 +411,9 @@ def hook_main() -> None:
     session_window_key = f"{tmux_session_name}:{window_id}"
 
     logger.debug(
-        "tmux key=%s, window_name=%s, session_id=%s, cwd=%s",
+        "tmux key=%s, provider=%s, window_name=%s, session_id=%s, cwd=%s",
         session_window_key,
+        provider,
         window_name,
         session_id,
         cwd,
@@ -342,7 +431,7 @@ def hook_main() -> None:
             fcntl.flock(lock_f, fcntl.LOCK_EX)
             logger.debug("Acquired lock on %s", lock_path)
             try:
-                session_map: dict[str, dict[str, str]] = {}
+                session_map: dict[str, dict[str, Any]] = {}
                 if map_file.exists():
                     try:
                         session_map = json.loads(map_file.read_text())
@@ -351,11 +440,16 @@ def hook_main() -> None:
                             "Failed to read existing session_map, starting fresh"
                         )
 
-                session_map[session_window_key] = {
+                entry: dict[str, Any] = {
                     "session_id": session_id,
                     "cwd": cwd,
                     "window_name": window_name,
+                    "provider": provider,
+                    "started_at": time.time(),
                 }
+                if transcript_path:
+                    entry["transcript_path"] = transcript_path
+                session_map[session_window_key] = entry
 
                 # Clean up old-format key ("session:window_name") if it exists.
                 # Previous versions keyed by window_name instead of window_id.
@@ -368,8 +462,9 @@ def hook_main() -> None:
 
                 atomic_write_json(map_file, session_map)
                 logger.info(
-                    "Updated session_map: %s -> session_id=%s, cwd=%s",
+                    "Updated session_map: %s -> provider=%s, session_id=%s, cwd=%s",
                     session_window_key,
+                    provider,
                     session_id,
                     cwd,
                 )
@@ -377,3 +472,48 @@ def hook_main() -> None:
                 fcntl.flock(lock_f, fcntl.LOCK_UN)
     except OSError as e:
         logger.error("Failed to write session_map: %s", e)
+
+
+def hook_main() -> None:
+    """Process a Claude Code or agy hook event from stdin, or install hooks."""
+    # Configure logging for the hook subprocess (main.py logging doesn't apply here)
+    logging.basicConfig(
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        level=logging.DEBUG,
+        stream=sys.stderr,
+    )
+
+    parser = argparse.ArgumentParser(
+        prog="ccbot hook",
+        description="Claude Code and Antigravity CLI (agy) session tracking hook",
+    )
+    parser.add_argument(
+        "--install",
+        action="store_true",
+        help="Install hooks into ~/.claude/settings.json and ~/.gemini/config/hooks.json",
+    )
+    # Parse only known args to avoid conflicts with stdin JSON
+    args, _ = parser.parse_known_args(sys.argv[2:])
+
+    if args.install:
+        logger.info("Hook install requested")
+        sys.exit(_install_hook())
+
+    # Normal hook processing: read JSON from stdin
+    logger.debug("Processing hook event from stdin")
+    try:
+        payload = json.load(sys.stdin)
+    except (json.JSONDecodeError, ValueError) as e:
+        logger.warning("Failed to parse stdin JSON: %s", e)
+        return
+
+    if not isinstance(payload, dict):
+        return
+
+    is_agy = "conversationId" in payload or "hookEventName" in payload
+    try:
+        _process_hook_payload(payload, is_agy=is_agy)
+    finally:
+        # Antigravity CLI requires a JSON object on stdout for every hook call
+        if is_agy:
+            print("{}")

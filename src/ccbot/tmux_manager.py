@@ -407,21 +407,25 @@ class TmuxManager:
         start_claude: bool = True,
         resume_session_id: str | None = None,
         fork_session_id: str | None = None,
+        provider: str = "claude",
     ) -> tuple[bool, str, str, str]:
-        """Create a new tmux window and optionally start Claude Code.
+        """Create a new tmux window and optionally start Claude Code or agy.
 
         Args:
             work_dir: Working directory for the new window
             window_name: Optional window name (defaults to directory name)
-            start_claude: Whether to start claude command
-            resume_session_id: If set, append --resume <id> to claude command
-            fork_session_id: Fork the resumed session into this new UUID
+            start_claude: Whether to start the agent CLI command
+            resume_session_id: If set, resume this session ID
+            fork_session_id: Fork the resumed session into this new UUID (Claude only)
+            provider: Agent CLI backend ("claude" or "agy")
 
         Returns:
             Tuple of (success, message, window_name, window_id)
         """
         if fork_session_id and not resume_session_id:
             return False, "Fork requires a session to resume", "", ""
+        if fork_session_id and provider == "agy":
+            return False, "Fork is not supported for agy sessions", "", ""
 
         # Validate directory first
         path = Path(work_dir).expanduser().resolve()
@@ -452,27 +456,36 @@ class TmuxManager:
 
                 wid = window.window_id or ""
 
-                # Prevent Claude Code from overriding window name
+                # Prevent the agent CLI from overriding window name
                 window.set_window_option("allow-rename", "off")
 
-                # Start Claude Code if requested
+                # Start agent CLI if requested
                 if start_claude:
                     pane = window.active_pane
                     if pane:
-                        cmd = config.claude_command
-                        if resume_session_id:
-                            cmd = f"{cmd} --resume {shlex.quote(resume_session_id)}"
-                        if fork_session_id:
-                            cmd = (
-                                f"{cmd} --fork-session"
-                                f" --session-id {shlex.quote(fork_session_id)}"
-                            )
+                        if provider == "agy":
+                            cmd = config.agy_command
+                            if resume_session_id:
+                                cmd = (
+                                    f"{cmd} --conversation "
+                                    f"{shlex.quote(resume_session_id)}"
+                                )
+                        else:
+                            cmd = config.claude_command
+                            if resume_session_id:
+                                cmd = f"{cmd} --resume {shlex.quote(resume_session_id)}"
+                            if fork_session_id:
+                                cmd = (
+                                    f"{cmd} --fork-session"
+                                    f" --session-id {shlex.quote(fork_session_id)}"
+                                )
                         pane.send_keys(cmd, enter=True)
 
                 logger.info(
-                    "Created window '%s' (id=%s) at %s",
+                    "Created window '%s' (id=%s, provider=%s) at %s",
                     final_window_name,
                     wid,
+                    provider,
                     path,
                 )
                 return (

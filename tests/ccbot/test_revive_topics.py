@@ -9,7 +9,7 @@ from ccbot.session import DeadBinding
 
 async def test_dead_topics_resume_their_sessions_in_new_windows():
     sm = MagicMock()
-    sm._locate_session_file.side_effect = lambda sid, cwd: (
+    sm._locate_session_file.side_effect = lambda sid, cwd, provider="claude": (
         Path(f"/p/{sid}.jsonl") if sid != "gone" else None
     )
     launch = AsyncMock(return_value=(True, "ok", "w", "@7", "s15"))
@@ -29,8 +29,11 @@ async def test_dead_topics_resume_their_sessions_in_new_windows():
         )
 
     launch.assert_awaited_once_with(
-        "/w", resume_session_id="s15", resume_file_path="/p/s15.jsonl"
+        "/w",
+        resume_session_id="s15",
+        resume_file_path="/p/s15.jsonl",
+        provider="claude",
     )
     tmux.rename_window.assert_awaited_once_with("@7", "vllm#713")
     sm.bind_thread.assert_called_once_with(5, 42, "@7", window_name="vllm#713")
-    start.assert_awaited_once_with("@7", "s15", resumed=True)
+    start.assert_awaited_once_with("@7", "s15", resumed=True, provider="claude")

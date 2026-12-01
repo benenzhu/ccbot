@@ -43,6 +43,7 @@ from typing import Any
 
 import aiofiles
 
+from .agy_transcript import AgyTranscriptParser, agy_transcript_path
 from .config import config
 from .monitor_state import DeliveryTicket, MonitorState, TrackedSession
 from .tmux_manager import tmux_manager
@@ -67,10 +68,12 @@ REPLAY_DIVIDER = "┄┄┄┄┄┄┄┄┄┄"
 
 @dataclass
 class SessionInfo:
-    """Information about a Claude Code session."""
+    """Information about a Claude Code or agy session."""
 
     session_id: str
     file_path: Path
+    provider: str = "claude"
+    started_at: float = 0.0
 
 
 @dataclass
@@ -138,6 +141,9 @@ class SessionMonitor:
         # Track last known session_map for detecting changes
         # Keys may be window_id (@12) or window_name (old format) during transition
         self._last_session_map: dict[str, str] = {}  # window_key -> session_id
+        # Per-session metadata from session_map.json (provider, transcript_path, started_at)
+        self._session_meta: dict[str, dict[str, Any]] = {}
+        self._started_at: float = time.time()
         # In-memory mtime cache for quick file change detection (not persisted)
         self._file_mtimes: dict[str, float] = {}  # session_id -> last_seen_mtime
         # Replaying sessions currently inside a run of dropped blocks (the
@@ -495,8 +501,35 @@ class SessionMonitor:
         """
         new_messages = []
 
-        # Scan projects to get available session files
+        # Scan Claude projects to get available session files
         sessions = await self.scan_projects()
+        seen_ids = {s.session_id for s in sessions}
+
+        # Add active agy sessions directly from session_map metadata / brain dir
+        for sid in active_session_ids:
+            if sid in seen_ids:
+                continue
+            meta = self._session_meta.get(sid)
+            if not meta or meta.get("provider") != "agy":
+                continue
+            raw_path = meta.get("transcript_path", "")
+            file_path: Path | None = Path(raw_path) if raw_path else None
+            if file_path is None or not file_path.exists():
+                file_path = agy_transcript_path(sid)
+            if file_path is None or not file_path.exists():
+                continue
+            started_at = meta.get("started_at", 0.0)
+            sessions.append(
+                SessionInfo(
+                    session_id=sid,
+                    file_path=file_path,
+                    provider="agy",
+                    started_at=float(started_at)
+                    if isinstance(started_at, (int, float))
+                    else 0.0,
+                )
+            )
+            seen_ids.add(sid)
 
         # Only process sessions that are in session_map
         for session_info in sessions:
@@ -506,23 +539,49 @@ class SessionMonitor:
                 tracked = self.state.get_session(session_info.session_id)
 
                 if tracked is None:
-                    # For new sessions, initialize offset to end of file
-                    # to avoid re-processing old messages
-                    try:
-                        file_size = session_info.file_path.stat().st_size
-                        current_mtime = session_info.file_path.stat().st_mtime
-                    except OSError:
-                        file_size = 0
-                        current_mtime = 0.0
-                    tracked = TrackedSession(
-                        session_id=session_info.session_id,
-                        file_path=str(session_info.file_path),
-                        last_byte_offset=file_size,
+                    # Fresh agy sessions fire SessionStart on their first user
+                    # message, when step 0/1 may already be in the transcript:
+                    # start at byte 0 so the first turn is not skipped.
+                    is_fresh_agy = (
+                        session_info.provider == "agy"
+                        and session_info.started_at >= self._started_at
                     )
-                    self.state.update_session(tracked)
-                    self._file_mtimes[session_info.session_id] = current_mtime
-                    logger.info(f"Started tracking session: {session_info.session_id}")
-                    continue
+                    if is_fresh_agy:
+                        tracked = TrackedSession(
+                            session_id=session_info.session_id,
+                            file_path=str(session_info.file_path),
+                            last_byte_offset=0,
+                            provider="agy",
+                        )
+                        self.state.update_session(tracked)
+                        self._file_mtimes[session_info.session_id] = 0.0
+                        logger.info(
+                            "Started tracking fresh agy session from byte 0: %s",
+                            session_info.session_id,
+                        )
+                    else:
+                        # For existing/Claude sessions, initialize offset to end of file
+                        # to avoid re-processing old messages
+                        try:
+                            file_size = session_info.file_path.stat().st_size
+                            current_mtime = session_info.file_path.stat().st_mtime
+                        except OSError:
+                            file_size = 0
+                            current_mtime = 0.0
+                        tracked = TrackedSession(
+                            session_id=session_info.session_id,
+                            file_path=str(session_info.file_path),
+                            last_byte_offset=file_size,
+                            provider=session_info.provider,
+                        )
+                        self.state.update_session(tracked)
+                        self._file_mtimes[session_info.session_id] = current_mtime
+                        logger.info(
+                            "Started tracking session: %s (provider=%s)",
+                            session_info.session_id,
+                            session_info.provider,
+                        )
+                        continue
 
                 # Check mtime + file size to see if file has changed
                 try:
@@ -565,12 +624,18 @@ class SessionMonitor:
                         f"session {session_info.session_id}"
                     )
 
-                # Parse new entries using the shared logic, carrying over pending tools
+                # Parse new entries using the provider-specific parser, carrying over pending tools
                 carry = self._pending_tools.get(session_info.session_id, {})
-                parsed_entries, remaining = TranscriptParser.parse_entries(
-                    new_entries,
-                    pending_tools=carry,
-                )
+                if session_info.provider == "agy":
+                    parsed_entries, remaining = AgyTranscriptParser.parse_entries(
+                        new_entries,
+                        pending_tools=carry,
+                    )
+                else:
+                    parsed_entries, remaining = TranscriptParser.parse_entries(
+                        new_entries,
+                        pending_tools=carry,
+                    )
                 if remaining:
                     self._pending_tools[session_info.session_id] = remaining
                 else:
@@ -651,6 +716,8 @@ class SessionMonitor:
         if config.subagent_topics:
             seen: set[str] = set()
             for session_info in sessions:
+                if session_info.provider == "agy":
+                    continue
                 parent = self.state.get_session(session_info.session_id)
                 if (
                     session_info.session_id in active_session_ids
@@ -904,6 +971,7 @@ class SessionMonitor:
         Only entries matching our tmux_session_name are processed.
         """
         window_to_session: dict[str, str] = {}
+        session_meta: dict[str, dict[str, Any]] = {}
         if config.session_map_file.exists():
             try:
                 async with aiofiles.open(config.session_map_file, "r") as f:
@@ -918,8 +986,14 @@ class SessionMonitor:
                     session_id = info.get("session_id", "")
                     if session_id:
                         window_to_session[window_key] = session_id
+                        session_meta[session_id] = {
+                            "provider": info.get("provider", "claude") or "claude",
+                            "transcript_path": info.get("transcript_path", ""),
+                            "started_at": info.get("started_at", 0.0),
+                        }
             except (json.JSONDecodeError, OSError):
                 pass
+        self._session_meta = session_meta
         return window_to_session
 
     async def _cleanup_all_stale_sessions(self) -> None:

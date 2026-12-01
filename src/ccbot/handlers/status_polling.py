@@ -67,6 +67,10 @@ async def update_status_message(
             )
         return
 
+    # Claude-specific TUI status/interactive regexes do not apply to agy
+    if session_manager.get_window_provider(window_id) == "agy":
+        return
+
     pane_text = await tmux_manager.capture_pane(w.window_id)
     if not pane_text:
         # Transient capture failure - keep existing status message
