@@ -26,6 +26,11 @@ from .config import SENSITIVE_ENV_VARS, config
 
 logger = logging.getLogger(__name__)
 
+# Guard against tmux 3.4 `send-keys` occasionally hanging in poll() and
+# freezing PTB's sequential update dispatcher indefinitely.
+SEND_KEYS_TIMEOUT = 60.0
+SEND_KEYS_MAX_ATTEMPTS = 2
+
 
 @dataclass
 class TmuxWindow:
@@ -225,6 +230,75 @@ class TmuxManager:
 
         return await asyncio.to_thread(_sync_capture)
 
+    def _tmux_base_cmd(self) -> list[str]:
+        """Base tmux CLI invocation honoring any custom server socket."""
+        cmd = ["tmux"]
+        if self._server is not None:
+            socket_name = getattr(self._server, "socket_name", None)
+            socket_path = getattr(self._server, "socket_path", None)
+            if socket_name:
+                cmd.extend(["-L", str(socket_name)])
+            elif socket_path:
+                cmd.extend(["-S", str(socket_path)])
+        return cmd
+
+    async def _run_send_keys(
+        self,
+        window_id: str,
+        *args: str,
+        timeout: float = SEND_KEYS_TIMEOUT,
+        max_attempts: int = SEND_KEYS_MAX_ATTEMPTS,
+    ) -> bool:
+        """Run ``tmux send-keys`` with ``DEVNULL`` stdin, a timeout, and retry.
+
+        If a ``tmux send-keys`` subprocess hangs, it is killed after ``timeout``
+        seconds and retried once rather than blocking the bot forever.
+        """
+        cmd = [*self._tmux_base_cmd(), "send-keys", "-t", window_id, *args]
+        for attempt in range(1, max_attempts + 1):
+            proc: asyncio.subprocess.Process | None = None
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+            except TimeoutError:
+                if proc is not None and proc.returncode is None:
+                    proc.kill()
+                    await proc.wait()
+                logger.warning(
+                    "tmux send-keys timed out after %.1fs for window %s (attempt %d/%d)",
+                    timeout,
+                    window_id,
+                    attempt,
+                    max_attempts,
+                )
+                continue
+            except OSError as e:
+                logger.error("Failed to launch tmux send-keys for %s: %s", window_id, e)
+                return False
+
+            if proc.returncode == 0:
+                return True
+            err_msg = stderr.decode("utf-8", errors="replace").strip()
+            logger.error(
+                "tmux send-keys failed for window %s (rc=%d): %s",
+                window_id,
+                proc.returncode,
+                err_msg,
+            )
+            return False
+
+        logger.error(
+            "tmux send-keys timed out for window %s after %d attempts",
+            window_id,
+            max_attempts,
+        )
+        return False
+
     async def send_keys(
         self, window_id: str, text: str, enter: bool = True, literal: bool = True
     ) -> bool:
@@ -241,90 +315,41 @@ class TmuxManager:
             True if successful, False otherwise
         """
         if literal and enter:
-            # Split into text + delay + Enter via libtmux.
+            # Split into text + delay + Enter.
             # Claude Code's TUI sometimes interprets a rapid-fire Enter
             # (arriving in the same input batch as the text) as a newline
             # rather than submit.  A 500ms gap lets the TUI process the
             # text before receiving Enter.
-            def _send_literal(chars: str) -> bool:
-                session = self.get_session()
-                if not session:
-                    logger.error("No tmux session found")
-                    return False
-                try:
-                    window = session.windows.get(window_id=window_id)
-                    if not window:
-                        logger.error(f"Window {window_id} not found")
-                        return False
-                    pane = window.active_pane
-                    if not pane:
-                        logger.error(f"No active pane in window {window_id}")
-                        return False
-                    pane.send_keys(chars, enter=False, literal=True)
-                    return True
-                except Exception as e:
-                    logger.error(f"Failed to send keys to window {window_id}: {e}")
-                    return False
-
-            def _send_enter() -> bool:
-                session = self.get_session()
-                if not session:
-                    return False
-                try:
-                    window = session.windows.get(window_id=window_id)
-                    if not window:
-                        return False
-                    pane = window.active_pane
-                    if not pane:
-                        return False
-                    pane.send_keys("", enter=True, literal=False)
-                    return True
-                except Exception as e:
-                    logger.error(f"Failed to send Enter to window {window_id}: {e}")
-                    return False
-
             # Claude Code's ! command mode: send "!" first so the TUI
             # switches to bash mode, wait 1s, then send the rest.
             if text.startswith("!"):
-                if not await asyncio.to_thread(_send_literal, "!"):
+                if not await self._run_send_keys(window_id, "-l", "--", "!"):
                     return False
                 rest = text[1:]
                 if rest:
                     await asyncio.sleep(1.0)
-                    if not await asyncio.to_thread(_send_literal, rest):
+                    if not await self._run_send_keys(window_id, "-l", "--", rest):
                         return False
-            else:
-                if not await asyncio.to_thread(_send_literal, text):
+            elif text:
+                if not await self._run_send_keys(window_id, "-l", "--", text):
                     return False
             await asyncio.sleep(0.5)
-            return await asyncio.to_thread(_send_enter)
+            return await self._run_send_keys(window_id, "Enter")
 
         # Other cases: special keys (literal=False) or no-enter
-        def _sync_send_keys() -> bool:
-            session = self.get_session()
-            if not session:
-                logger.error("No tmux session found")
-                return False
-
-            try:
-                window = session.windows.get(window_id=window_id)
-                if not window:
-                    logger.error(f"Window {window_id} not found")
-                    return False
-
-                pane = window.active_pane
-                if not pane:
-                    logger.error(f"No active pane in window {window_id}")
-                    return False
-
-                pane.send_keys(text, enter=enter, literal=literal)
+        if literal:
+            if not text:
                 return True
+            return await self._run_send_keys(window_id, "-l", "--", text)
 
-            except Exception as e:
-                logger.error(f"Failed to send keys to window {window_id}: {e}")
-                return False
-
-        return await asyncio.to_thread(_sync_send_keys)
+        args: list[str] = []
+        if text:
+            args.append(text)
+        if enter:
+            args.append("Enter")
+        if not args:
+            return True
+        return await self._run_send_keys(window_id, *args)
 
     async def rename_window(self, window_id: str, new_name: str) -> bool:
         """Rename a tmux window by its ID."""

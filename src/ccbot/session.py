@@ -39,6 +39,7 @@ from .agy_transcript import (
     agy_transcript_path,
     get_agy_session,
     list_agy_sessions_for_directory,
+    read_agy_parent_map,
 )
 from .config import config
 from .tmux_manager import tmux_manager
@@ -591,6 +592,7 @@ class SessionManager:
         prefix = f"{config.tmux_session_name}:"
         valid_wids: set[str] = set()
         changed = False
+        agy_parents: dict[str, str] | None = None
 
         for key, info in session_map.items():
             # Only process entries for our tmux session
@@ -607,6 +609,21 @@ class SessionManager:
             new_tpath = info.get("transcript_path", "") or ""
             if not new_sid:
                 continue
+            # Defense in depth: if an agy subagent's SessionStart raced SQLite
+            # and landed in session_map.json, resolve back to its root parent
+            # conversation so session_manager and session_monitor stay in sync.
+            if new_provider == "agy":
+                if agy_parents is None:
+                    agy_parents = read_agy_parent_map()
+                seen_chain: set[str] = set()
+                root_id = new_sid
+                while root_id in agy_parents and root_id not in seen_chain:
+                    seen_chain.add(root_id)
+                    root_id = agy_parents[root_id]
+                if root_id != new_sid:
+                    new_sid = root_id
+                    parent_path = agy_transcript_path(root_id)
+                    new_tpath = str(parent_path) if parent_path else ""
             state = self.get_window_state(window_id)
             if (
                 state.session_id != new_sid

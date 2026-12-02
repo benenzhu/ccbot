@@ -34,6 +34,10 @@ from .transcript_parser import ParsedEntry, PendingToolInfo, TranscriptParser
 logger = logging.getLogger(__name__)
 
 _RE_USER_REQUEST = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
+_RE_SUBAGENT_MSG = re.compile(
+    r"\[Message\][^\n]*?\bsender=[^\s]+[^\n]*?\bcontent=(.*)",
+    re.DOTALL,
+)
 _RE_STRIP_BLOCKS = re.compile(
     r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>.*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE|SYSTEM_MESSAGE)>",
     re.DOTALL,
@@ -51,6 +55,16 @@ class AgySessionMeta:
     file_path: str
     custom_title: str = ""
     mtime: float = 0.0
+
+
+@dataclass
+class AgySubagentInfo:
+    """Metadata for one Antigravity CLI subagent conversation."""
+
+    conversation_id: str
+    parent_conversation_id: str
+    agent_name: str = ""
+    title: str = ""
 
 
 def _decode_workspace_uri(raw: str) -> str | None:
@@ -134,6 +148,60 @@ def read_agy_titles(data_dir: Path | None = None) -> dict[str, str]:
         str(cid): str(title).strip()
         for cid, title in rows
         if isinstance(cid, str) and isinstance(title, str) and title.strip()
+    }
+
+
+def read_agy_subagents(
+    data_dir: Path | None = None,
+) -> dict[str, list[AgySubagentInfo]]:
+    """Read ``{parent_conversation_id: [AgySubagentInfo, ...]}`` from SQLite.
+
+    Reads ``conversation_summaries.db`` read-only, returning all subagent
+    conversations that have a non-empty ``parent_conversation_id``.
+    """
+    root = data_dir if data_dir is not None else config.agy_data_dir
+    db_path = root / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT conversation_id, parent_conversation_id, agent_name, title "
+                "FROM conversation_summaries "
+                "WHERE parent_conversation_id != '' "
+                "ORDER BY last_modified_time ASC"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return {}
+    grouped: dict[str, list[AgySubagentInfo]] = {}
+    for cid, parent_id, agent_name, title in rows:
+        if not isinstance(cid, str) or not isinstance(parent_id, str):
+            continue
+        cid_s = cid.strip()
+        parent_s = parent_id.strip()
+        if not cid_s or not parent_s:
+            continue
+        grouped.setdefault(parent_s, []).append(
+            AgySubagentInfo(
+                conversation_id=cid_s,
+                parent_conversation_id=parent_s,
+                agent_name=str(agent_name or "").strip(),
+                title=str(title or "").strip(),
+            )
+        )
+    return grouped
+
+
+def read_agy_parent_map(data_dir: Path | None = None) -> dict[str, str]:
+    """Return ``{subagent_conversation_id: parent_conversation_id}`` from SQLite."""
+    by_parent = read_agy_subagents(data_dir=data_dir)
+    return {
+        sub.conversation_id: parent_id
+        for parent_id, subs in by_parent.items()
+        for sub in subs
     }
 
 
@@ -317,6 +385,18 @@ _AGY_TOOL_DISPLAY: dict[str, tuple[str, tuple[str, ...]]] = {
 }
 
 
+def _extract_subagent_system_message(raw: str) -> str:
+    """Extract the task/follow-up text from an agy subagent's SYSTEM_MESSAGE."""
+    m = _RE_SUBAGENT_MSG.search(raw)
+    if not m:
+        return ""
+    body = m.group(1)
+    end_tag = body.rfind("</SYSTEM_MESSAGE>")
+    if end_tag != -1:
+        body = body[:end_tag]
+    return body.strip()
+
+
 def _format_token_count(tokens: int) -> str:
     """Format a token count compactly (e.g. 501703 -> '501.7k')."""
     if tokens >= 1000:
@@ -396,6 +476,8 @@ class AgyTranscriptParser:
         cls,
         entries: list[dict[str, Any]],
         pending_tools: dict[str, PendingToolInfo] | None = None,
+        *,
+        include_subagent_messages: bool = False,
     ) -> tuple[list[ParsedEntry], dict[str, PendingToolInfo]]:
         """Parse a sequence of agy JSONL entries into ``ParsedEntry`` objects.
 
@@ -436,6 +518,21 @@ class AgyTranscriptParser:
                             source_index=entry_idx,
                         )
                     )
+
+            elif entry_type == "SYSTEM_MESSAGE" and include_subagent_messages:
+                raw = data.get("content")
+                if isinstance(raw, str):
+                    clean = _extract_subagent_system_message(raw)
+                    if clean:
+                        result.append(
+                            ParsedEntry(
+                                role="user",
+                                text=clean,
+                                content_type="text",
+                                timestamp=entry_ts,
+                                source_index=entry_idx,
+                            )
+                        )
 
             elif entry_type == "PLANNER_RESPONSE":
                 thinking = data.get("thinking")

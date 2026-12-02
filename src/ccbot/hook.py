@@ -24,6 +24,7 @@ import logging
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -329,6 +330,77 @@ def _install_hook() -> int:
     return _install_agy_hook(hook_command)
 
 
+def _agy_data_dir() -> Path:
+    """Resolve Antigravity CLI data directory without importing config.py."""
+    raw = os.environ.get("AGY_DATA_DIR")
+    return Path(raw) if raw else Path.home() / ".gemini" / "antigravity-cli"
+
+
+def _is_agy_subagent(
+    session_id: str, payload: dict[str, Any], transcript_path: str = ""
+) -> bool:
+    """True if an agy SessionStart belongs to an in-process subagent.
+
+    agy runs subagents inside the same CLI process, so `_runs_under_another_claude`
+    cannot distinguish them via `/proc`. Allowing a subagent's SessionStart to
+    write session_map.json would hijack the parent window's topic.
+    """
+    if (
+        payload.get("parentConversationId")
+        or payload.get("parent_conversation_id")
+        or payload.get("isSubagent")
+        or (
+            isinstance(payload.get("nestingDepth"), int) and payload["nestingDepth"] > 0
+        )
+    ):
+        return True
+
+    db_path = _agy_data_dir() / "conversation_summaries.db"
+    if db_path.is_file():
+        try:
+            conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+            try:
+                row = conn.execute(
+                    "SELECT parent_conversation_id, nesting_depth "
+                    "FROM conversation_summaries WHERE conversation_id = ?",
+                    (session_id,),
+                ).fetchone()
+            finally:
+                conn.close()
+            if row is not None:
+                parent_id, depth = row
+                if (isinstance(parent_id, str) and parent_id.strip()) or (
+                    isinstance(depth, int) and depth > 0
+                ):
+                    return True
+        except (sqlite3.Error, OSError):
+            pass
+
+    # Fallback if SQLite hasn't flushed yet: subagent transcripts begin with a
+    # SYSTEM_MESSAGE carrying `[Message] ... sender=<parent_uuid>` instead of
+    # a USER_INPUT step.
+    if transcript_path:
+        path = Path(transcript_path)
+        full = path.with_name("transcript_full.jsonl")
+        target = full if full.is_file() else path
+        if target.is_file():
+            try:
+                with target.open("r", encoding="utf-8") as f:
+                    first_line = f.readline()
+                if first_line:
+                    first = json.loads(first_line)
+                    if (
+                        isinstance(first, dict)
+                        and first.get("type") == "SYSTEM_MESSAGE"
+                        and "sender=" in str(first.get("content") or "")
+                    ):
+                        return True
+            except (OSError, json.JSONDecodeError):
+                pass
+
+    return False
+
+
 def _process_hook_payload(payload: dict[str, Any], *, is_agy: bool) -> None:
     """Validate and record a SessionStart hook payload in session_map.json."""
     if is_agy:
@@ -371,6 +443,15 @@ def _process_hook_payload(payload: dict[str, Any], *, is_agy: bool) -> None:
             "Ignoring SessionStart of an agent started by another one "
             "(provider=%s, session_id=%s, cwd=%s): the window keeps its session",
             provider,
+            session_id,
+            cwd,
+        )
+        return
+
+    if is_agy and _is_agy_subagent(session_id, payload, transcript_path):
+        logger.info(
+            "Ignoring SessionStart of agy subagent "
+            "(session_id=%s, cwd=%s): the window keeps its parent session",
             session_id,
             cwd,
         )
@@ -439,6 +520,28 @@ def _process_hook_payload(payload: dict[str, Any], *, is_agy: bool) -> None:
                         logger.warning(
                             "Failed to read existing session_map, starting fresh"
                         )
+
+                # agy fires SessionStart for in-process subagents before SQLite
+                # or transcript_full.jsonl has flushed. Subagents have an empty
+                # lastUserInput while the parent agy session is already active
+                # on this window; refuse to overwrite it.
+                existing = session_map.get(session_window_key)
+                if (
+                    is_agy
+                    and not str(payload.get("lastUserInput") or "").strip()
+                    and isinstance(existing, dict)
+                    and existing.get("provider") == "agy"
+                    and existing.get("session_id")
+                    and existing.get("session_id") != session_id
+                ):
+                    logger.info(
+                        "Ignoring agy SessionStart without lastUserInput "
+                        "(session_id=%s): window %s keeps existing session %s",
+                        session_id,
+                        session_window_key,
+                        existing.get("session_id"),
+                    )
+                    return
 
                 entry: dict[str, Any] = {
                     "session_id": session_id,

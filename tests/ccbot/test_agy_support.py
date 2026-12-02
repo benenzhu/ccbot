@@ -683,3 +683,245 @@ class TestAgyRenameSync:
             message_thread_id=244270,
             name="ccbot2",
         )
+
+
+class TestAgySubagents:
+    def test_hook_ignores_agy_subagent_via_db_and_transcript_fallback(
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str],
+    ) -> None:
+        import sqlite3
+
+        parent_sid = "11111111-1111-1111-1111-111111111111"
+        sub_db_sid = "22222222-2222-2222-2222-222222222222"
+        sub_file_sid = "33333333-3333-3333-3333-333333333333"
+
+        ccbot_dir = tmp_path / "ccbot"
+        ccbot_dir.mkdir()
+        map_file = ccbot_dir / "session_map.json"
+        map_file.write_text(
+            json.dumps(
+                {
+                    "ccbot:@33": {
+                        "session_id": parent_sid,
+                        "cwd": str(tmp_path),
+                        "window_name": "agy proj",
+                        "provider": "agy",
+                    }
+                }
+            )
+        )
+
+        agy_dir = tmp_path / "agy"
+        agy_dir.mkdir()
+        db_path = agy_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id text, parent_conversation_id text, nesting_depth integer)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?)",
+            (sub_db_sid, parent_sid, 1),
+        )
+        conn.commit()
+        conn.close()
+
+        # Subagent not yet in DB, detected via step-0 SYSTEM_MESSAGE sender=
+        sub_log_dir = agy_dir / "brain" / sub_file_sid / ".system_generated" / "logs"
+        sub_log_dir.mkdir(parents=True)
+        sub_transcript = sub_log_dir / "transcript_full.jsonl"
+        sub_transcript.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "SYSTEM_MESSAGE",
+                    "content": f"<SYSTEM_MESSAGE>\n[Message] sender={parent_sid} content=Do research\n</SYSTEM_MESSAGE>",
+                }
+            )
+            + "\n"
+        )
+
+        monkeypatch.setenv("CCBOT_DIR", str(ccbot_dir))
+        monkeypatch.setenv("AGY_DATA_DIR", str(agy_dir))
+        monkeypatch.setenv("TMUX_PANE", "%33")
+        monkeypatch.setattr(hook, "_runs_under_another_claude", lambda: False)
+        monkeypatch.setattr(
+            hook.subprocess,
+            "run",
+            MagicMock(return_value=MagicMock(stdout="ccbot:@33:agy proj\n")),
+        )
+
+        for sid, tpath in [(sub_db_sid, ""), (sub_file_sid, str(sub_transcript))]:
+            payload = {
+                "conversationId": sid,
+                "cwd": str(tmp_path),
+                "hookEventName": "SessionStart",
+                "transcriptPath": tpath,
+            }
+            monkeypatch.setattr("sys.argv", ["ccbot", "hook"])
+            monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+            hook.hook_main()
+            assert capsys.readouterr().out.strip() == "{}"
+
+        # Parent window binding must remain untouched
+        saved = json.loads(map_file.read_text())
+        assert saved["ccbot:@33"]["session_id"] == parent_sid
+
+        # Even if neither DB nor transcript exists yet, an empty lastUserInput
+        # SessionStart on an already-active agy window is ignored as a subagent.
+        race_sub_sid = "44444444-4444-4444-4444-444444444444"
+        payload = {
+            "conversationId": race_sub_sid,
+            "cwd": str(tmp_path),
+            "hookEventName": "SessionStart",
+            "lastUserInput": "",
+        }
+        monkeypatch.setattr("sys.argv", ["ccbot", "hook"])
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        hook.hook_main()
+        assert capsys.readouterr().out.strip() == "{}"
+        saved = json.loads(map_file.read_text())
+        assert saved["ccbot:@33"]["session_id"] == parent_sid
+
+        # A real new conversation (e.g. after /clear) has non-empty lastUserInput -> updates
+        new_main_sid = "55555555-5555-5555-5555-555555555555"
+        payload = {
+            "conversationId": new_main_sid,
+            "cwd": str(tmp_path),
+            "hookEventName": "SessionStart",
+            "lastUserInput": "hello new session",
+        }
+        monkeypatch.setattr("sys.argv", ["ccbot", "hook"])
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        hook.hook_main()
+        assert capsys.readouterr().out.strip() == "{}"
+        saved = json.loads(map_file.read_text())
+        assert saved["ccbot:@33"]["session_id"] == new_main_sid
+
+    async def test_monitor_tracks_agy_subagents_and_recovers_hijacked_map(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import sqlite3
+
+        parent_sid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
+        sub_sid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb"
+
+        agy_dir = tmp_path / "agy"
+        for sid, lines in [
+            (
+                parent_sid,
+                [
+                    {
+                        "step_index": 0,
+                        "source": "USER_EXPLICIT",
+                        "type": "USER_INPUT",
+                        "created_at": "2026-12-02T09:00:00Z",
+                        "content": "<USER_REQUEST>\nstart\n</USER_REQUEST>",
+                    }
+                ],
+            ),
+            (
+                sub_sid,
+                [
+                    {
+                        "step_index": 0,
+                        "source": "SYSTEM",
+                        "type": "SYSTEM_MESSAGE",
+                        "created_at": "2026-12-02T09:01:00Z",
+                        "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-02T09:01:00Z sender={parent_sid} priority=HIGH content=Inspect module layout\n</SYSTEM_MESSAGE>",
+                    },
+                    {
+                        "step_index": 1,
+                        "source": "MODEL",
+                        "type": "PLANNER_RESPONSE",
+                        "created_at": "2026-12-02T09:02:00Z",
+                        "content": "Layout looks clean.",
+                    },
+                ],
+            ),
+        ]:
+            logs_dir = agy_dir / "brain" / sid / ".system_generated" / "logs"
+            logs_dir.mkdir(parents=True)
+            (logs_dir / "transcript_full.jsonl").write_text(
+                "\n".join(json.dumps(l) for l in lines) + "\n"
+            )
+
+        db_path = agy_dir / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries "
+            "(conversation_id text, parent_conversation_id text, agent_name text, title text, last_modified_time text)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?)",
+            (sub_sid, parent_sid, "research", "", "2026-12-02 09:02:00+00:00"),
+        )
+        conn.commit()
+        conn.close()
+
+        # Simulate a hijacked session_map.json pointing to sub_sid
+        smap_file = tmp_path / "session_map.json"
+        smap_file.write_text(
+            json.dumps(
+                {
+                    "ccbot:@33": {
+                        "session_id": sub_sid,
+                        "cwd": str(tmp_path),
+                        "window_name": "agy proj",
+                        "provider": "agy",
+                        "started_at": 1.0,
+                    }
+                }
+            )
+        )
+
+        monkeypatch.setattr(config, "agy_data_dir", agy_dir)
+        monkeypatch.setattr(config, "agy_brain_path", agy_dir / "brain")
+        monkeypatch.setattr(config, "session_map_file", smap_file)
+        monkeypatch.setattr(config, "tmux_session_name", "ccbot")
+        monkeypatch.setattr(config, "subagent_topics", True)
+
+        mon = SessionMonitor(
+            projects_path=tmp_path / "projects",
+            state_file=tmp_path / "monitor_state.json",
+        )
+        # Defense in depth resolves sub_sid back to parent_sid in both monitor and SessionManager
+        loaded = await mon._load_current_session_map()
+        assert loaded == {"@33": parent_sid}
+
+        monkeypatch.setattr(SessionManager, "_load_state", lambda self: None)
+        monkeypatch.setattr(SessionManager, "_save_state", lambda self: None)
+        sm = SessionManager()
+        await sm.load_session_map()
+        assert sm.get_window_state("@33").session_id == parent_sid
+
+        # Pre-register parent with subagents_since=0 so subagent is read from byte 0
+        from ccbot.monitor_state import TrackedSession
+
+        parent_tracked = TrackedSession(
+            session_id=parent_sid,
+            file_path=str(
+                agy_dir
+                / "brain"
+                / parent_sid
+                / ".system_generated"
+                / "logs"
+                / "transcript_full.jsonl"
+            ),
+            provider="agy",
+            subagents_since=0.0,
+        )
+        mon.state.update_session(parent_tracked)
+
+        msgs = await mon._check_agy_subagents(parent_tracked)
+        assert len(msgs) == 2
+        assert msgs[0].session_id == parent_sid
+        assert msgs[0].agent_id == sub_sid
+        assert msgs[0].agent_description == "research"
+        assert "Inspect module layout" in msgs[0].text
+        assert msgs[0].content_type == "notification"
+        assert msgs[1].text == "Layout looks clean."
+        assert msgs[1].agent_finished is True

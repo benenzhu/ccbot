@@ -44,9 +44,12 @@ from typing import Any
 import aiofiles
 
 from .agy_transcript import (
+    AgySubagentInfo,
     AgyTranscriptParser,
     agy_summaries_db_mtime,
     agy_transcript_path,
+    read_agy_parent_map,
+    read_agy_subagents,
     read_agy_titles,
 )
 from .config import config
@@ -141,9 +144,11 @@ class SessionMonitor:
         # handed to the rename callback
         self._titles: dict[str, str] = {}
         self._renames: list[tuple[str, str]] = []
-        # Cached mtime + titles from agy's conversation_summaries.db
+        # Cached mtime + titles/subagents from agy's conversation_summaries.db
         self._agy_db_mtime: tuple[float, float] = (0.0, 0.0)
         self._agy_titles_cache: dict[str, str] = {}
+        self._agy_subagents_mtime: tuple[float, float] = (0.0, 0.0)
+        self._agy_subagents_cache: dict[str, list[AgySubagentInfo]] = {}
         # Per-session pending tool_use state carried across poll cycles
         self._pending_tools: dict[str, dict[str, Any]] = {}  # session_id -> pending
         # Track last known session_map for detecting changes
@@ -758,8 +763,6 @@ class SessionMonitor:
         if config.subagent_topics:
             seen: set[str] = set()
             for session_info in sessions:
-                if session_info.provider == "agy":
-                    continue
                 parent = self.state.get_session(session_info.session_id)
                 if (
                     session_info.session_id in active_session_ids
@@ -767,9 +770,12 @@ class SessionMonitor:
                     and parent is not None
                 ):
                     seen.add(session_info.session_id)
-                    new_messages.extend(
-                        await self._check_subagents(parent, session_info.file_path)
-                    )
+                    if session_info.provider == "agy":
+                        new_messages.extend(await self._check_agy_subagents(parent))
+                    else:
+                        new_messages.extend(
+                            await self._check_subagents(parent, session_info.file_path)
+                        )
 
         self.state.save_if_dirty()
         return new_messages
@@ -796,7 +802,7 @@ class SessionMonitor:
                     elif skip and entry.get("uuid") in skip:
                         continue
                     looked += 1
-                    stamp = entry.get("timestamp")
+                    stamp = entry.get("timestamp") or entry.get("created_at")
                     if isinstance(stamp, str):
                         try:
                             return datetime.fromisoformat(stamp).timestamp()
@@ -1003,6 +1009,125 @@ class SessionMonitor:
             self.state.update_session(tracked)
         return messages
 
+    def _get_agy_subagents(self, parent_session_id: str) -> list[AgySubagentInfo]:
+        """Return subagents of an agy parent session from conversation_summaries.db."""
+        mtime = agy_summaries_db_mtime()
+        if mtime != self._agy_subagents_mtime:
+            self._agy_subagents_cache = read_agy_subagents()
+            self._agy_subagents_mtime = mtime
+        return self._agy_subagents_cache.get(parent_session_id, [])
+
+    async def _check_agy_subagents(self, parent: TrackedSession) -> list[NewMessage]:
+        """New messages from the subagents an agy session started."""
+        subagents = self._get_agy_subagents(parent.session_id)
+        if not subagents:
+            return []
+        messages: list[NewMessage] = []
+        for sub in subagents:
+            path = agy_transcript_path(sub.conversation_id)
+            if path is None:
+                continue
+            key = f"{AGENT_KEY_PREFIX}{sub.conversation_id}"
+            tracked = self.state.get_session(key)
+            if tracked is None:
+                started = self._first_timestamp(path)
+                if started is None:
+                    continue
+                tracked = TrackedSession(
+                    session_id=key,
+                    file_path=str(path),
+                    parent_session_id=parent.session_id,
+                    provider="agy",
+                )
+                if started < parent.subagents_since:
+                    try:
+                        st = path.stat()
+                    except OSError:
+                        continue
+                    tracked.last_byte_offset = st.st_size
+                    self._file_mtimes[key] = st.st_mtime
+                else:
+                    logger.info(
+                        "Started tracking agy subagent %s (%s) of session %s",
+                        key,
+                        sub.agent_name or "subagent",
+                        parent.session_id,
+                    )
+                self.state.update_session(tracked)
+            try:
+                messages.extend(await self._read_agy_subagent(tracked, path, sub))
+            except OSError as e:
+                logger.debug(f"Error processing agy subagent {key}: {e}")
+        return messages
+
+    async def _read_agy_subagent(
+        self, tracked: TrackedSession, path: Path, sub: AgySubagentInfo
+    ) -> list[NewMessage]:
+        """New messages in one agy subagent's transcript."""
+        key = tracked.session_id
+        st = path.stat()
+        if (
+            st.st_mtime <= self._file_mtimes.get(key, 0.0)
+            and st.st_size <= tracked.last_byte_offset
+        ):
+            return []
+        previous_offset = tracked.last_byte_offset
+        lines = await self._read_new_lines_with_offsets(tracked, path)
+        read_at = time.time()
+        self._file_mtimes[key] = st.st_mtime
+        entries = [entry for _, entry in lines]
+
+        parsed_entries, remaining = AgyTranscriptParser.parse_entries(
+            entries,
+            pending_tools=self._pending_tools.get(key, {}),
+            include_subagent_messages=True,
+        )
+        if remaining:
+            self._pending_tools[key] = remaining
+        else:
+            self._pending_tools.pop(key, None)
+
+        description = sub.title or sub.agent_name or sub.conversation_id[:8]
+        messages: list[NewMessage] = []
+        for entry in parsed_entries:
+            if not entry.text and not entry.image_data:
+                continue
+            if entry.content_type == "thinking" and not config.show_thinking:
+                continue
+            if 0 <= entry.source_index < len(lines):
+                line_offset, source = lines[entry.source_index]
+            else:
+                line_offset, source = previous_offset, {}
+            text, content_type, role = entry.text, entry.content_type, entry.role
+            if role == "user":
+                is_task = source.get("step_index") == 0
+                text = TranscriptParser.format_subagent_input(text, is_task=is_task)
+                content_type, role = "notification", "assistant"
+            finished = source.get("type") == "PLANNER_RESPONSE" and not source.get(
+                "tool_calls"
+            )
+            messages.append(
+                NewMessage(
+                    session_id=tracked.parent_session_id,
+                    text=text,
+                    is_complete=True,
+                    content_type=content_type,
+                    tool_use_id=entry.tool_use_id,
+                    role=role,
+                    tool_name=entry.tool_name,
+                    image_data=entry.image_data,
+                    read_at=read_at,
+                    ticket=self.state.open_ticket(tracked, line_offset),
+                    agent_id=sub.conversation_id,
+                    agent_description=description,
+                    agent_file=str(path),
+                    agent_finished=finished,
+                )
+            )
+        if tracked.last_byte_offset != previous_offset:
+            self.state.update_session(tracked)
+        return messages
+
     async def _load_current_session_map(self) -> dict[str, str]:
         """Load current session_map and return window_key -> session_id mapping.
 
@@ -1020,19 +1145,45 @@ class SessionMonitor:
                     content = await f.read()
                 session_map = json.loads(content)
                 prefix = f"{config.tmux_session_name}:"
+                agy_parents: dict[str, str] | None = None
                 for key, info in session_map.items():
                     # Only process entries for our tmux session
                     if not key.startswith(prefix):
                         continue
                     window_key = key[len(prefix) :]
                     session_id = info.get("session_id", "")
-                    if session_id:
-                        window_to_session[window_key] = session_id
-                        session_meta[session_id] = {
-                            "provider": info.get("provider", "claude") or "claude",
-                            "transcript_path": info.get("transcript_path", ""),
-                            "started_at": info.get("started_at", 0.0),
-                        }
+                    if not session_id:
+                        continue
+                    provider = info.get("provider", "claude") or "claude"
+                    transcript_path = info.get("transcript_path", "")
+                    # Defense in depth: if an agy subagent's SessionStart raced
+                    # SQLite and wrote into session_map, walk back to its root
+                    # parent conversation so the window isn't hijacked.
+                    if provider == "agy":
+                        if agy_parents is None:
+                            agy_parents = read_agy_parent_map()
+                        seen_chain: set[str] = set()
+                        root_id = session_id
+                        while root_id in agy_parents and root_id not in seen_chain:
+                            seen_chain.add(root_id)
+                            root_id = agy_parents[root_id]
+                        if root_id != session_id:
+                            logger.debug(
+                                "Ignoring agy subagent %s in session_map for %s; "
+                                "using parent %s",
+                                session_id,
+                                window_key,
+                                root_id,
+                            )
+                            session_id = root_id
+                            parent_path = agy_transcript_path(root_id)
+                            transcript_path = str(parent_path) if parent_path else ""
+                    window_to_session[window_key] = session_id
+                    session_meta[session_id] = {
+                        "provider": provider,
+                        "transcript_path": transcript_path,
+                        "started_at": info.get("started_at", 0.0),
+                    }
             except (json.JSONDecodeError, OSError):
                 pass
         self._session_meta = session_meta
