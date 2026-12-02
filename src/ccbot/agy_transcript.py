@@ -22,6 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import sqlite3
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -89,6 +90,53 @@ def agy_transcript_path(
     return None
 
 
+def agy_summaries_db_mtime(data_dir: Path | None = None) -> tuple[float, float]:
+    """Return ``(db_mtime, wal_mtime)`` for agy's ``conversation_summaries.db``.
+
+    SQLite in WAL mode appends updates to ``-wal`` before checkpointing to the
+    main DB file, so checking both mtimes detects `/rename` writes reliably.
+    """
+    root = data_dir if data_dir is not None else config.agy_data_dir
+    db_path = root / "conversation_summaries.db"
+    wal_path = root / "conversation_summaries.db-wal"
+    try:
+        db_mtime = db_path.stat().st_mtime
+    except OSError:
+        db_mtime = 0.0
+    try:
+        wal_mtime = wal_path.stat().st_mtime
+    except OSError:
+        wal_mtime = 0.0
+    return db_mtime, wal_mtime
+
+
+def read_agy_titles(data_dir: Path | None = None) -> dict[str, str]:
+    """Read ``{conversation_id: title}`` from agy's ``conversation_summaries.db``.
+
+    agy writes `/rename` updates to SQLite immediately while ``cache/conversation_metadata.json``
+    can lag behind. Opens the DB read-only and returns ``{}`` on any I/O or SQL error.
+    """
+    root = data_dir if data_dir is not None else config.agy_data_dir
+    db_path = root / "conversation_summaries.db"
+    if not db_path.is_file():
+        return {}
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(
+                "SELECT conversation_id, title FROM conversation_summaries WHERE title != ''"
+            ).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        return {}
+    return {
+        str(cid): str(title).strip()
+        for cid, title in rows
+        if isinstance(cid, str) and isinstance(title, str) and title.strip()
+    }
+
+
 def _read_metadata_conversations(data_dir: Path) -> dict[str, dict[str, Any]]:
     meta_file = data_dir / "cache" / "conversation_metadata.json"
     try:
@@ -142,7 +190,8 @@ def get_agy_session(
     if not isinstance(summary_obj, dict):
         summary_obj = {}
 
-    title = str(summary_obj.get("Title") or "").strip()
+    db_title = read_agy_titles(root).get(session_id, "")
+    title = db_title or str(summary_obj.get("Title") or "").strip()
     preview = str(summary_obj.get("Preview") or "").strip()
     num_steps = summary_obj.get("NumSteps")
     if not isinstance(num_steps, int) or num_steps <= 0:
@@ -266,6 +315,38 @@ _AGY_TOOL_DISPLAY: dict[str, tuple[str, tuple[str, ...]]] = {
     "manage_task": ("Task", ("Action", "TaskId")),
     "update_steps": ("Steps", ()),
 }
+
+
+def _format_token_count(tokens: int) -> str:
+    """Format a token count compactly (e.g. 501703 -> '501.7k')."""
+    if tokens >= 1000:
+        return f"{tokens / 1000:.1f}k"
+    return str(tokens)
+
+
+def _format_checkpoint(data: dict[str, Any]) -> str:
+    """Format an agy CHECKPOINT (context compaction) entry as full Markdown."""
+    content = data.get("content")
+    body = content.strip() if isinstance(content, str) else ""
+    if not body:
+        return ""
+    in_tok = data.get("input_tokens")
+    cache_tok = data.get("cache_read_tokens")
+    out_tok = data.get("output_tokens")
+    before = (in_tok if isinstance(in_tok, int) else 0) + (
+        cache_tok if isinstance(cache_tok, int) else 0
+    )
+    summary_tok = out_tok if isinstance(out_tok, int) else 0
+    if before > 0 and summary_tok > 0:
+        header = (
+            f"🗜️ **Context compacted** "
+            f"({_format_token_count(before)} → {_format_token_count(summary_tok)} summary)"
+        )
+    elif before > 0:
+        header = f"🗜️ **Context compacted** ({_format_token_count(before)})"
+    else:
+        header = "🗜️ **Context compacted**"
+    return f"{header}\n\n{body}"
 
 
 class AgyTranscriptParser:
@@ -534,6 +615,19 @@ class AgyTranscriptParser:
                             ),
                             content_type="tool_result",
                             tool_use_id=tool_id,
+                            timestamp=entry_ts,
+                            source_index=entry_idx,
+                        )
+                    )
+
+            elif entry_type == "CHECKPOINT":
+                text = _format_checkpoint(data)
+                if text:
+                    result.append(
+                        ParsedEntry(
+                            role="assistant",
+                            text=text,
+                            content_type="notification",
                             timestamp=entry_ts,
                             source_index=entry_idx,
                         )

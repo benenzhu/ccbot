@@ -62,6 +62,38 @@ class TestConvertMarkdown:
         assert "before" in result
         assert "after" in result
 
+    def test_blockquote_inside_list_item_starts_at_col_zero(self) -> None:
+        result = convert_markdown("- item\n  > line 1\n  > line 2")
+        lines = result.splitlines()
+        assert lines == ["⦁ item", ">line 1", ">line 2"]
+
+    def test_expandable_blockquote_inside_nested_list_starts_at_col_zero(self) -> None:
+        long_note = "a" * 210
+        result = convert_markdown(f"- outer\n  - inner\n    > {long_note}")
+        lines = result.splitlines()
+        assert lines[0] == "⦁ outer"
+        assert lines[1] == "  ⦁ inner"
+        assert lines[2].startswith("**>") and lines[2].endswith("||")
+
+    def test_blockquote_as_first_line_of_list_item(self) -> None:
+        result = convert_markdown("- > quoted")
+        assert result.splitlines() == ["⦁", ">quoted"]
+
+    def test_nested_blockquotes_flatten_without_unescaped_gt(self) -> None:
+        result = convert_markdown("> outer\n>> inner")
+        assert result.splitlines() == [">outer", ">\\> inner"]
+
+    def test_nested_long_blockquote_has_single_closer(self) -> None:
+        result = convert_markdown("> outer\n>> " + "x" * 210)
+        lines = result.splitlines()
+        assert lines[0] == "**>outer"
+        assert lines[1].startswith(">\\> ")
+        assert lines[1].endswith("||") and not lines[1].endswith("||||")
+
+    def test_code_block_gt_inside_list_stays_indented_and_escaped(self) -> None:
+        result = convert_markdown("- item\n  ```\n  > not a quote\n  ```")
+        assert "  \\> not a quote" in result
+
 
 class TestTablesInConvertMarkdown:
     TABLE = "| op | ms |\n|---|---|\n| gemm | 1.5 |"

@@ -258,6 +258,23 @@ def _split_line_segments_plain(line: str) -> list[tuple[str, int]]:
     return segments
 
 
+def _encode_png8(img: Image.Image) -> bytes:
+    """Encode an RGB terminal image as a 256-color palette PNG (PNG-8).
+
+    Terminal panes have a flat dark background plus a small set of ANSI colors,
+    so 256-color FASTOCTREE quantization without dithering shrinks screenshots
+    by ~3x while keeping text and ANSI colors sharp.
+    """
+    paletted = img.quantize(
+        colors=256,
+        method=Image.Quantize.FASTOCTREE,
+        dither=Image.Dither.NONE,
+    )
+    buf = io.BytesIO()
+    paletted.save(buf, format="PNG", optimize=True, compress_level=9)
+    return buf.getvalue()
+
+
 async def text_to_image(
     text: str, font_size: int = 28, with_ansi: bool = True
 ) -> bytes:
@@ -330,9 +347,7 @@ async def text_to_image(
                 x += bbox[2] - bbox[0]
             y += line_height
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG")
-        return buf.getvalue()
+        return _encode_png8(img)
 
     # Run CPU-intensive image rendering in thread pool
     return await asyncio.to_thread(_render_image)
@@ -485,8 +500,6 @@ async def render_table_image(
             width=2,
         )
 
-        buf = io.BytesIO()
-        img.save(buf, format="PNG", optimize=True, compress_level=9)
-        return buf.getvalue()
+        return _encode_png8(img)
 
     return await asyncio.to_thread(_render)

@@ -180,6 +180,37 @@ class TestAgyTranscriptParser:
         assert "Read(/tmp/foo.py)" in parsed[0].text
         assert TranscriptParser.EXPANDABLE_QUOTE_START in parsed[0].text
 
+    def test_parses_checkpoint_compaction_in_full(self) -> None:
+        long_body = "# Resuming from a compaction\n\n" + ("details line\n" * 400)
+        entries = [
+            {
+                "step_index": 369,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "status": "DONE",
+                "created_at": "2026-12-02T06:37:35Z",
+                "input_tokens": 7240,
+                "cache_read_tokens": 494463,
+                "output_tokens": 7596,
+                "content": long_body,
+            },
+            {
+                "step_index": 370,
+                "source": "SYSTEM",
+                "type": "CHECKPOINT",
+                "content": "   ",
+            },
+        ]
+        parsed, _ = AgyTranscriptParser.parse_entries(entries, pending_tools={})
+        assert len(parsed) == 1
+        assert parsed[0].role == "assistant"
+        assert parsed[0].content_type == "notification"
+        assert parsed[0].text.startswith(
+            "🗜️ **Context compacted** (501.7k → 7.6k summary)\n\n# Resuming from a compaction"
+        )
+        # No truncation at parse layer
+        assert long_body.strip() in parsed[0].text
+
 
 class TestAgySessionDiscovery:
     def test_lists_workspace_sessions_and_skips_internal(self, tmp_path: Path) -> None:
@@ -475,23 +506,34 @@ class TestAgyUIAndGuards:
             await update_status_message(MagicMock(), 100, "@9", thread_id=42)
         tm.capture_pane.assert_not_awaited()
 
-    async def test_fork_and_btw_reject_agy_sessions(
+    async def test_fork_rejects_and_btw_relays_in_background_for_agy_sessions(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        import asyncio
+
         sm = MagicMock()
         sm.resolve_window_for_thread.return_value = "@9"
         sm.get_window_provider.return_value = "agy"
+        sm.get_display_name.return_value = "proj"
         sm.get_window_state.return_value = MagicMock(
             provider="agy", session_id="sid", cwd="/tmp"
         )
         tm = MagicMock()
         tm.find_window_by_id = AsyncMock(return_value=MagicMock(window_id="@9"))
         reply = AsyncMock()
+        gate = asyncio.Event()
+
+        async def slow_btw(*args: object, **kwargs: object) -> tuple[bool, str]:
+            await gate.wait()
+            return True, "agy side answer"
+
+        run_btw = AsyncMock(side_effect=slow_btw)
 
         update = MagicMock()
         update.effective_user.id = 12345
         update.effective_chat = None
         update.message.text = "/fork newname"
+        update.message.chat.send_action = AsyncMock()
         context = MagicMock()
 
         with (
@@ -500,11 +542,144 @@ class TestAgyUIAndGuards:
             patch.object(bot, "session_manager", sm),
             patch.object(bot, "tmux_manager", tm),
             patch.object(bot, "safe_reply", reply),
+            patch.object(bot, "run_side_question", run_btw),
         ):
             await bot.fork_command(update, context)
             assert "not supported for agy" in reply.call_args.args[1]
 
             reply.reset_mock()
             update.message.text = "/btw quick question"
+            # btw_command must return immediately without blocking on slow_btw
             await bot.btw_command(update, context)
-            assert "not supported for agy" in reply.call_args.args[1]
+            assert len(bot._btw_tasks) == 1
+            reply.assert_not_awaited()
+
+            gate.set()
+            await asyncio.gather(*list(bot._btw_tasks))
+            assert not bot._btw_tasks
+            run_btw.assert_awaited_once_with("@9", "quick question", provider="agy")
+            assert "agy side answer" in reply.call_args.args[1]
+
+
+class TestAgyRenameSync:
+    def test_read_agy_titles_and_get_session_prefers_db(self, tmp_path: Path) -> None:
+        import sqlite3
+
+        from ccbot.agy_transcript import get_agy_session, read_agy_titles
+
+        sid = "11111111-2222-3333-4444-555555555555"
+        logs_dir = tmp_path / "brain" / sid / ".system_generated" / "logs"
+        logs_dir.mkdir(parents=True)
+        (logs_dir / "transcript_full.jsonl").write_text('{"type":"USER_INPUT"}\n')
+
+        cache_dir = tmp_path / "cache"
+        cache_dir.mkdir()
+        (cache_dir / "conversation_metadata.json").write_text(
+            json.dumps(
+                {"conversations": {sid: {"summary": {"Title": "General Greeting"}}}}
+            )
+        )
+
+        db_path = tmp_path / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)", (sid, "ccbot2")
+        )
+        conn.commit()
+        conn.close()
+
+        assert read_agy_titles(tmp_path) == {sid: "ccbot2"}
+        meta = get_agy_session(sid, data_dir=tmp_path)
+        assert meta is not None
+        assert meta.custom_title == "ccbot2"
+
+    def test_monitor_detects_agy_db_rename_after_baseline(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        import sqlite3
+
+        sid = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        db_path = tmp_path / "conversation_summaries.db"
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "CREATE TABLE conversation_summaries (conversation_id text, title text)"
+        )
+        conn.execute(
+            "INSERT INTO conversation_summaries VALUES (?, ?)",
+            (sid, "General Greeting"),
+        )
+        conn.commit()
+        conn.close()
+
+        monkeypatch.setattr(config, "agy_data_dir", tmp_path)
+        mon = SessionMonitor(
+            projects_path=tmp_path / "projects",
+            state_file=tmp_path / "monitor_state.json",
+        )
+
+        # First sight of auto-generated title sets baseline without firing rename
+        mon._check_agy_renames([sid])
+        assert mon.take_renames() == []
+
+        # Subsequent /rename updates SQLite title -> fires rename once
+        conn = sqlite3.connect(db_path)
+        conn.execute(
+            "UPDATE conversation_summaries SET title = ? WHERE conversation_id = ?",
+            ("ccbot2", sid),
+        )
+        conn.commit()
+        conn.close()
+        st = db_path.stat()
+        os.utime(db_path, (st.st_atime + 2, st.st_mtime + 2))
+
+        mon._check_agy_renames([sid])
+        assert mon.take_renames() == [(sid, "ccbot2")]
+
+        # Polling again with same title does not re-fire
+        mon._check_agy_renames([sid])
+        assert mon.take_renames() == []
+
+    async def test_forward_rename_syncs_agy_window_and_topic(self) -> None:
+        sm = MagicMock()
+        sm.resolve_window_for_thread.return_value = "@29"
+        sm.get_display_name.return_value = "ccbot"
+        sm.get_window_provider.return_value = "agy"
+        sm.send_to_window = AsyncMock(return_value=(True, "ok"))
+        sm.iter_thread_bindings.return_value = [(12345, 244270, "@29")]
+        sm.resolve_chat_id.return_value = 12345
+
+        tm = MagicMock()
+        tm.find_window_by_id = AsyncMock(return_value=MagicMock(window_id="@29"))
+        tm.rename_window = AsyncMock(return_value=True)
+
+        update = MagicMock()
+        update.effective_user.id = 12345
+        update.effective_chat = None
+        update.message.text = "/rename ccbot2"
+        update.message.chat.send_action = AsyncMock()
+        context = MagicMock()
+        context.bot.edit_forum_topic = AsyncMock()
+        reply = AsyncMock()
+
+        with (
+            patch.object(bot, "is_user_allowed", return_value=True),
+            patch.object(bot, "_get_thread_id", return_value=244270),
+            patch.object(bot, "session_manager", sm),
+            patch.object(bot, "tmux_manager", tm),
+            patch.object(bot, "safe_reply", reply),
+            patch.object(bot, "shown_state", return_value=None),
+            patch.object(bot, "note_topic_name"),
+        ):
+            await bot.forward_command_handler(update, context)
+
+        tm.rename_window.assert_awaited_once_with("@29", "ccbot2")
+        sm.update_display_name.assert_called_once_with("@29", "ccbot2")
+        context.bot.edit_forum_topic.assert_awaited_once_with(
+            chat_id=12345,
+            message_thread_id=244270,
+            name="ccbot2",
+        )

@@ -43,7 +43,12 @@ from typing import Any
 
 import aiofiles
 
-from .agy_transcript import AgyTranscriptParser, agy_transcript_path
+from .agy_transcript import (
+    AgyTranscriptParser,
+    agy_summaries_db_mtime,
+    agy_transcript_path,
+    read_agy_titles,
+)
 from .config import config
 from .monitor_state import DeliveryTicket, MonitorState, TrackedSession
 from .tmux_manager import tmux_manager
@@ -136,6 +141,9 @@ class SessionMonitor:
         # handed to the rename callback
         self._titles: dict[str, str] = {}
         self._renames: list[tuple[str, str]] = []
+        # Cached mtime + titles from agy's conversation_summaries.db
+        self._agy_db_mtime: tuple[float, float] = (0.0, 0.0)
+        self._agy_titles_cache: dict[str, str] = {}
         # Per-session pending tool_use state carried across poll cycles
         self._pending_tools: dict[str, dict[str, Any]] = {}  # session_id -> pending
         # Track last known session_map for detecting changes
@@ -287,6 +295,32 @@ class SessionMonitor:
         if title and self._titles.get(session_id) != title:
             self._titles[session_id] = title
             self._renames.append((session_id, title))
+
+    def _check_agy_renames(self, agy_session_ids: list[str]) -> None:
+        """Detect `/rename` changes for agy sessions via conversation_summaries.db.
+
+        agy does not write `custom-title` lines to its JSONL transcript; it
+        updates `conversation_summaries.title` in SQLite. The first non-empty
+        title seen for a session (either agy's auto-generated initial title or
+        the existing title on bot restart) is recorded as a baseline without
+        renaming; subsequent changes to a different non-empty title fire a rename.
+        """
+        if not agy_session_ids:
+            return
+        mtime = agy_summaries_db_mtime()
+        if mtime != self._agy_db_mtime:
+            self._agy_titles_cache = read_agy_titles()
+            self._agy_db_mtime = mtime
+        for sid in agy_session_ids:
+            title = self._agy_titles_cache.get(sid, "").strip()
+            if not title:
+                continue
+            prev = self._titles.get(sid)
+            if prev is None:
+                self._titles[sid] = title
+            elif prev != title:
+                self._titles[sid] = title
+                self._renames.append((sid, title))
 
     def take_renames(self) -> list[tuple[str, str]]:
         """Title changes noted since the last call, as (session_id, title)."""
@@ -712,6 +746,14 @@ class SessionMonitor:
 
             except OSError as e:
                 logger.debug(f"Error processing session {session_info.session_id}: {e}")
+
+        # Check agy session titles in conversation_summaries.db for /rename updates
+        agy_session_ids = [
+            s.session_id
+            for s in sessions
+            if s.provider == "agy" and s.session_id in active_session_ids
+        ]
+        self._check_agy_renames(agy_session_ids)
 
         if config.subagent_topics:
             seen: set[str] = set()

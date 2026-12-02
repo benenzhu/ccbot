@@ -250,11 +250,18 @@ def _render_expandable_quote(m: re.Match[str]) -> str:
 
 
 class _PlainHeadingRenderer(TelegramMarkdownRenderer):
-    """TelegramMarkdownRenderer without the emoji heading prefixes.
+    """TelegramMarkdownRenderer with ccbot's Telegram MarkdownV2 fixes.
 
-    The library prefixes headings with 📌/✏️/📚/🔖 by level; we render
-    them as plain bold text instead.
+    - Headings render as plain bold text instead of emoji-prefixed lines.
+    - Blockquotes inside list items stay at column 0 (Telegram rejects
+      indented ``>`` / ``**>`` as an unescaped reserved character).
+    - Nested blockquotes flatten into ``>\\>`` lines (Telegram forbids
+      nested ``>>`` / ``>**>`` and duplicate ``||`` closers).
     """
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        super().__init__(*args, **kwargs)  # type: ignore[arg-type]
+        self._quote_depth = 0
 
     def render_heading(
         self, token: block_token.Heading, max_line_length: int
@@ -273,6 +280,81 @@ class _PlainHeadingRenderer(TelegramMarkdownRenderer):
         if not line:
             return []
         return [tg_markdown.bold(line)]
+
+    def render_quote(
+        self, token: block_token.Quote, max_line_length: int
+    ) -> Iterable[str]:
+        if self._quote_depth > 0:
+            max_child_len = max_line_length - 2 if max_line_length else None
+            self._quote_depth += 1
+            try:
+                lines = list(
+                    self.blocks_to_lines(
+                        token.children,  # type: ignore[arg-type]
+                        max_line_length=max_child_len,  # type: ignore[arg-type]
+                    )
+                )
+            finally:
+                self._quote_depth -= 1
+            yield from self.prefix_lines(
+                lines or [""],
+                first_line_prefix="\\> ",
+                following_line_prefix="\\> ",
+            )
+            return
+
+        self._quote_depth += 1
+        try:
+            yield from super().render_quote(token, max_line_length)
+        finally:
+            self._quote_depth -= 1
+
+    def render_list_item(
+        self, token: block_token.ListItem, max_line_length: int
+    ) -> Iterable[str]:
+        token_origin = str(token.leader).strip()
+        if token_origin.endswith("."):
+            if not token.leader.endswith(" "):
+                token.leader += " "
+            token.leader = tg_markdown.escape(token.leader)
+        else:
+            token.leader = tg_markdown.escape("⦁")
+
+        if self.normalize_whitespace:
+            prepend = len(token.leader) + 1
+            indentation = 0
+        else:
+            prepend = token.prepend
+            indentation = token.indentation
+        max_child_len = max_line_length - prepend if max_line_length else None
+        lines = list(
+            self.blocks_to_lines(
+                token.children,  # type: ignore[arg-type]
+                max_line_length=max_child_len,  # type: ignore[arg-type]
+            )
+        )
+        first_prefix = (
+            " " * indentation
+            + token.leader
+            + " " * (prepend - len(token.leader) - indentation)
+        )
+        following_prefix = " " * prepend
+
+        is_first = True
+        for line in lines or [""]:
+            if line.startswith((">", "**>")):
+                # Telegram requires blockquote markers at column 0.
+                if is_first:
+                    bullet = first_prefix.rstrip()
+                    if bullet:
+                        yield bullet
+                    is_first = False
+                yield line
+                continue
+            prefix = first_prefix if is_first else following_prefix
+            is_first = False
+            prefixed = prefix + line
+            yield prefixed if not prefixed.isspace() else ""
 
 
 def _markdownify(text: str) -> str:

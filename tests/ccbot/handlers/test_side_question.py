@@ -3,7 +3,11 @@
 from unittest.mock import AsyncMock, patch
 
 from ccbot.handlers import side_question
-from ccbot.handlers.side_question import parse_btw_panel, run_side_question
+from ccbot.handlers.side_question import (
+    parse_agy_btw_panel,
+    parse_btw_panel,
+    run_side_question,
+)
 
 # Captured from Claude Code 2.1.263 while the main turn was still running.
 PENDING = """\
@@ -240,3 +244,118 @@ async def test_a_large_window_is_left_alone():
     ):
         await run_side_question("@1", "q", timeout=30)
     assert all(c.args[0] != "resize-window" for c in calls.await_args_list)
+
+
+AGY_IDLE = """\
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+"""
+
+AGY_PENDING = """\
+ ┃ ⣯  Working... (Enter/Esc to cancel)
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+"""
+
+AGY_SETTLED = """\
+  OK
+
+ ┃ /btw what is 2+2?
+ ┃
+ ┃   4
+ ┃
+ ┃   Second paragraph.
+ ┃ Tab to expand · Enter/Esc to dismiss
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+"""
+
+AGY_NARROW = """\
+ ┃ /btw what is 2+2?
+ ┃   4
+ ┃ Tab to expand ·
+ ┃ Enter/Esc to dismiss
+────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────
+"""
+
+
+class TestParseAgyBtwPanel:
+    def test_absent_and_stray_bar_ignored(self):
+        assert not parse_agy_btw_panel(AGY_IDLE).present
+        assert not parse_agy_btw_panel(" ┃ just a stray vertical bar\n").present
+
+    def test_pending(self):
+        st = parse_agy_btw_panel(AGY_PENDING)
+        assert st.present and not st.settled
+
+    def test_settled_scrapes_body_without_question_or_hint(self):
+        st = parse_agy_btw_panel(AGY_SETTLED)
+        assert st.present and st.settled
+        assert st.answer == "4\n\nSecond paragraph."
+
+    def test_wrapped_hint_excluded_from_body(self):
+        st = parse_agy_btw_panel(AGY_NARROW)
+        assert st.present and st.settled
+        assert st.answer == "4"
+
+
+async def test_agy_happy_path_copies_via_slash_copy_without_extra_escape():
+    patches = _patches(
+        captures=[AGY_IDLE, AGY_PENDING, AGY_SETTLED, AGY_IDLE],
+        buffers=["buffer5", "buffer6"],
+    )
+    with (
+        patches[0] as send,
+        patches[1],
+        patches[2] as keys,
+        patches[3],
+        patches[4] as tmux,
+        patches[5],
+    ):
+        ok, answer = await run_side_question("@29", "what?", timeout=30, provider="agy")
+
+    assert ok and answer == "full **md**"
+    sent = [c.args for c in send.await_args_list]
+    assert sent == [("@29", "/btw what?"), ("@29", "/copy btw")]
+    # Card was already dismissed by /copy btw -> must NOT send Escape
+    keys.assert_not_awaited()
+    called = [c.args for c in tmux.await_args_list]
+    assert ("show-buffer", "-b", "buffer6") in called
+    assert ("delete-buffer", "-b", "buffer6") in called
+
+
+async def test_agy_dismisses_stale_card_and_falls_back_to_scraped_body():
+    patches = _patches(
+        captures=[AGY_SETTLED, AGY_SETTLED, AGY_SETTLED],
+        buffers=["buffer1"] * 10,
+    )
+    with (
+        patches[0] as send,
+        patches[1],
+        patches[2] as keys,
+        patches[3],
+        patches[4],
+        patches[5],
+    ):
+        ok, answer = await run_side_question("@29", "q", timeout=30, provider="agy")
+
+    assert ok and answer == "4\n\nSecond paragraph."
+    assert [c.args for c in send.await_args_list] == [
+        ("@29", "/btw q"),
+        ("@29", "/copy btw"),
+    ]
+    # Dismissed stale card before sending, and dismissed still-open card afterwards
+    assert [c.args[1] for c in keys.await_args_list] == ["\x1b", "\x1b"]
+
+
+async def test_agy_rejects_when_card_already_pending():
+    patches = _patches(captures=[AGY_PENDING], buffers=[])
+    with patches[0] as send, patches[1], patches[2], patches[3], patches[4], patches[5]:
+        ok, msg = await run_side_question("@29", "q", timeout=30, provider="agy")
+    assert not ok and "already in progress" in msg
+    send.assert_not_awaited()

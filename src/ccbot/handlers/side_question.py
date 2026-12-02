@@ -1,19 +1,18 @@
-"""Side questions (/btw) relayed through Claude Code's own TUI panel.
+"""Side questions (/btw) relayed through Claude Code's or agy's TUI panel.
 
-Claude Code answers /btw in an overlay panel and keeps the exchange only in
-process memory, so the JSONL monitor never sees it. This module types the
-/btw into the tmux window, watches the pane until the panel settles, presses
-`c` so the TUI copies the full answer (as Markdown) into a tmux paste buffer
-via OSC 52, reads that buffer, and closes the panel with Escape. Using the
-real /btw keeps the main conversation's prompt cache, unlike a separate
-`claude -p` run.
+Both Claude Code and Antigravity CLI (agy) answer /btw in an overlay panel/card
+without adding the exchange to the main conversation transcript, so the JSONL
+monitor never sees it. This module types /btw into the tmux window, watches the
+pane until the panel settles, copies the full answer (as Markdown) into a tmux
+paste buffer via OSC 52 (`c` in Claude Code, `/copy btw` in agy), reads that
+buffer, and dismisses the panel if it is still open.
 
 The panel needs room: in a narrow window its hint bar wraps over lines, in a
 short one a long answer pushes the hint bar off screen. A window smaller than
 BTW_MIN_WIDTH x BTW_MIN_HEIGHT is enlarged while the side question runs, then
 put back; the parser also reads a wrapped hint bar.
 
-Key pieces: parse_btw_panel (pane text → PanelState), run_side_question.
+Key pieces: parse_btw_panel, parse_agy_btw_panel, run_side_question.
 """
 
 import asyncio
@@ -43,6 +42,18 @@ _RE_SETTLED_HINT = re.compile(r"\bc to copy\b|Copied to clipboard")
 _RE_PENDING = re.compile(r"Answering…")
 _RE_ERROR = re.compile(r"Failed to get response|No response received")
 _HINT_MAX_LINES = 4  # lines a wrapped hint bar may take
+
+# agy /btw card anatomy (observed on Antigravity CLI 1.5.x):
+#   Pending:
+#      ┃ ⣯  Working... (Enter/Esc to cancel)
+#   Settled:
+#      ┃ /btw <question>
+#      ┃
+#      ┃   <answer>
+#      ┃ Tab to expand · Enter/Esc to dismiss
+_RE_AGY_CARD_LINE = re.compile(r"^\s*┃ ?(.*)$")
+_RE_AGY_PENDING_HINT = re.compile(r"Enter/Esc to cancel")
+_RE_AGY_SETTLED_HINT = re.compile(r"Enter/Esc to dismiss")
 
 # A smaller window is enlarged to this while a side question runs (the hint
 # bar, ~80 columns with history, fits on one line and below a long answer)
@@ -111,6 +122,55 @@ def parse_btw_panel(pane_text: str) -> PanelState:
     )
 
 
+def parse_agy_btw_panel(pane_text: str) -> PanelState:
+    """Locate agy's ``┃``-bordered /btw card in captured pane text."""
+    lines = pane_text.split("\n")
+    end = len(lines) - 1
+    while end >= 0 and not _RE_AGY_CARD_LINE.match(lines[end]):
+        end -= 1
+    if end < 0:
+        return PanelState()
+
+    start = end
+    while start > 0 and _RE_AGY_CARD_LINE.match(lines[start - 1]):
+        start -= 1
+
+    card_lines: list[str] = []
+    for raw in lines[start : end + 1]:
+        m = _RE_AGY_CARD_LINE.match(raw)
+        if m:
+            card_lines.append(m.group(1).rstrip())
+    if not card_lines:
+        return PanelState()
+
+    # Check the trailing 1.._HINT_MAX_LINES lines for agy's card hint bar
+    tail_start = max(0, len(card_lines) - _HINT_MAX_LINES)
+    tail_text = " ".join(
+        line.strip() for line in card_lines[tail_start:] if line.strip()
+    )
+    if _RE_AGY_PENDING_HINT.search(tail_text):
+        return PanelState(present=True, settled=False)
+    if not _RE_AGY_SETTLED_HINT.search(tail_text):
+        return PanelState()
+
+    # Locate the first line belonging to the settled hint bar
+    hint_idx = len(card_lines) - 1
+    while hint_idx > tail_start and not _RE_AGY_SETTLED_HINT.search(
+        card_lines[hint_idx]
+    ):
+        hint_idx -= 1
+    # If hint wrapped onto previous line (e.g. "Tab to expand ·\nEnter/Esc to dismiss"),
+    # exclude that fragment from the answer body too.
+    if hint_idx > 0 and card_lines[hint_idx - 1].rstrip().endswith("·"):
+        hint_idx -= 1
+
+    body_start = 0
+    if body_start < hint_idx and _RE_QUESTION_LINE.match(card_lines[body_start]):
+        body_start += 1
+    body = textwrap.dedent("\n".join(card_lines[body_start:hint_idx])).strip("\n")
+    return PanelState(present=True, settled=True, answer=body)
+
+
 async def _tmux(*args: str) -> str | None:
     """Run a tmux CLI command, returning stdout or None on failure."""
     try:
@@ -148,6 +208,22 @@ async def _copy_answer_via_buffer(window_id: str) -> str:
         return ""
     for _ in range(6):
         await asyncio.sleep(0.4)
+        name = await _newest_buffer_name()
+        if name and name != before:
+            text = await _tmux("show-buffer", "-b", name)
+            await _tmux("delete-buffer", "-b", name)
+            return (text or "").strip()
+    return ""
+
+
+async def _copy_agy_answer_via_buffer(window_id: str) -> str:
+    """Run ``/copy btw`` in agy and read the OSC 52 tmux paste buffer."""
+    before = await _newest_buffer_name()
+    ok, _ = await session_manager.send_to_window(window_id, "/copy btw")
+    if not ok:
+        return ""
+    for _ in range(8):
+        await asyncio.sleep(0.35)
         name = await _newest_buffer_name()
         if name and name != before:
             text = await _tmux("show-buffer", "-b", name)
@@ -199,20 +275,77 @@ async def run_side_question(
     question: str,
     timeout: float | None = None,
     poll_interval: float = 1.0,
+    *,
+    provider: str | None = None,
 ) -> tuple[bool, str]:
     """Ask `question` via /btw in `window_id` and return (ok, answer_or_error)."""
     if window_id in _active_windows:
         return False, "a side question is already in progress for this window"
     timeout = config.btw_timeout if timeout is None else timeout
+    resolved_provider = (
+        provider
+        if provider is not None
+        else session_manager.get_window_provider(window_id)
+    )
     _active_windows.add(window_id)
     old_size = None
     try:
         old_size = await _make_room(window_id)
+        if resolved_provider == "agy":
+            return await _run_agy(window_id, question, timeout, poll_interval)
         return await _run(window_id, question, timeout, poll_interval)
     finally:
         if old_size is not None:
             await _restore_size(window_id, old_size)
         _active_windows.discard(window_id)
+
+
+async def _run_agy(
+    window_id: str, question: str, timeout: float, poll_interval: float
+) -> tuple[bool, str]:
+    # Dismiss any stale settled /btw card first so we don't mistake it for the new answer.
+    before_pane = await tmux_manager.capture_pane(window_id)
+    if before_pane:
+        existing = parse_agy_btw_panel(before_pane)
+        if existing.present and not existing.settled:
+            return False, "a side question is already in progress"
+        if existing.present and existing.settled:
+            await _close_panel(window_id)
+            await asyncio.sleep(0.3)
+
+    ok, msg = await session_manager.send_to_window(window_id, f"/btw {question}")
+    if not ok:
+        return False, msg
+
+    deadline = time.monotonic() + timeout
+    seen_panel = False
+    state = PanelState()
+    while time.monotonic() < deadline:
+        await asyncio.sleep(poll_interval)
+        pane = await tmux_manager.capture_pane(window_id)
+        if not pane:
+            continue
+        state = parse_agy_btw_panel(pane)
+        if not state.present:
+            continue
+        seen_panel = True
+        if state.settled:
+            break
+    else:
+        why = "card never appeared" if not seen_panel else "still answering"
+        logger.warning("agy side question timed out in %s (%s)", window_id, why)
+        return False, f"timed out after {timeout:.0f}s ({why})"
+
+    answer = await _copy_agy_answer_via_buffer(window_id) or state.answer
+    # Only send Escape if the /btw card is still open: /copy btw usually dismisses
+    # it already, and an extra Escape would cancel the main agent's running turn.
+    after_pane = await tmux_manager.capture_pane(window_id)
+    if after_pane and parse_agy_btw_panel(after_pane).present:
+        await _close_panel(window_id)
+    if not answer.strip():
+        return False, "empty answer"
+    logger.info("agy side question answered in %s (len=%d)", window_id, len(answer))
+    return True, answer.strip()
 
 
 async def _run(

@@ -416,6 +416,32 @@ async def esc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await safe_reply(update.message, "⎋ Sent Escape")
 
 
+# Side questions (/btw) running in the background so the update dispatcher
+# stays free for /screenshot and other topics while polling for an answer
+_btw_tasks: set[asyncio.Task[None]] = set()
+
+
+async def _finish_btw(
+    message: Message,
+    wid: str,
+    display: str,
+    question: str,
+    provider: str,
+) -> None:
+    """Run a /btw side question in the background and reply with its answer."""
+    try:
+        ok, answer = await run_side_question(wid, question, provider=provider)
+        if not ok:
+            await safe_reply(message, f"❌ [{display}] btw failed: {answer}")
+            return
+        for part in build_response_parts(answer, True, "text", "assistant"):
+            await safe_reply(message, part)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.exception("Side question task failed for window %s", display)
+
+
 async def btw_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Ask a /btw side question and relay the answer from the TUI panel."""
     user = update.effective_user
@@ -443,19 +469,20 @@ async def btw_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await safe_reply(update.message, f"❌ Window '{display}' no longer exists.")
         return
 
-    if session_manager.get_window_provider(wid) == "agy":
-        await safe_reply(update.message, "❌ /btw is not supported for agy sessions.")
-        return
-
+    provider = session_manager.get_window_provider(wid)
     display = session_manager.get_display_name(wid)
-    logger.info("Side question for window %s (user=%d)", display, user.id)
+    logger.info(
+        "Side question for window %s (provider=%s, user=%d)", display, provider, user.id
+    )
     await update.message.chat.send_action(ChatAction.TYPING)
-    ok, answer = await run_side_question(wid, question)
-    if not ok:
-        await safe_reply(update.message, f"❌ [{display}] btw failed: {answer}")
-        return
-    for part in build_response_parts(answer, True, "text", "assistant"):
-        await safe_reply(update.message, part)
+    # In the background: updates are handled one at a time, and /btw can poll
+    # for up to btw_timeout seconds while the user runs /screenshot or talks to
+    # other topics.
+    task = asyncio.create_task(
+        _finish_btw(update.message, wid, display, question, provider)
+    )
+    _btw_tasks.add(task)
+    task.add_done_callback(_btw_tasks.discard)
 
 
 async def usage_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -690,6 +717,31 @@ async def topic_edited_handler(
         user.id,
         thread_id,
     )
+
+
+async def _rename_window_and_topics(wid: str, title: str, bot: Bot) -> None:
+    """Rename a tmux window and all Telegram topics bound to it."""
+    name = title[: ForumTopicLimit.MAX_NAME_LENGTH]
+    if not name:
+        return
+    old_name = session_manager.get_display_name(wid)
+    if old_name != name:
+        await tmux_manager.rename_window(wid, name)
+        session_manager.update_display_name(wid, name)
+        logger.info("Session renamed: '%s' -> '%s' (window=%s)", old_name, name, wid)
+    for user_id, thread_id, bound_wid in session_manager.iter_thread_bindings():
+        if bound_wid != wid:
+            continue
+        topic = topic_name(name, shown_state(user_id, thread_id))
+        try:
+            await bot.edit_forum_topic(
+                chat_id=session_manager.resolve_chat_id(user_id, thread_id),
+                message_thread_id=thread_id,
+                name=topic,
+            )
+            note_topic_name(user_id, thread_id, topic)
+        except Exception as e:
+            logger.debug(f"Failed to rename topic {thread_id}: {e}")
 
 
 async def handle_session_renamed(session_id: str, title: str, bot: Bot) -> None:
@@ -935,9 +987,23 @@ async def forward_command_handler(
         await safe_reply(update.message, f"⚡ [{display}] Sent: {cc_slash}")
         # If /clear command was sent, clear the session association
         # so we can detect the new session after first message
-        if cc_slash.strip().lower() == "/clear":
+        stripped_cmd = cc_slash.strip()
+        if stripped_cmd.lower() == "/clear":
             logger.info("Clearing session for window %s after /clear", display)
             session_manager.clear_window_session(wid)
+
+        # agy does not emit a custom-title JSONL entry on /rename, and may not
+        # have a session_id yet before the first message: sync window + topic
+        # immediately when /rename <name> is forwarded to an agy window.
+        rename_parts = stripped_cmd.split(None, 1)
+        if (
+            len(rename_parts) == 2
+            and rename_parts[0].lower() == "/rename"
+            and session_manager.get_window_provider(wid) == "agy"
+        ):
+            new_title = rename_parts[1].strip()
+            if new_title:
+                await _rename_window_and_topics(wid, new_title, context.bot)
 
         # Interactive commands (e.g. /model) render a terminal-based UI
         # with no JSONL tool_use entry.  The status poller already detects
@@ -2860,6 +2926,12 @@ async def post_shutdown(application: Application) -> None:
         except asyncio.CancelledError:
             pass
         _status_poll_task = None
+
+    for task in list(_btw_tasks):
+        task.cancel()
+    if _btw_tasks:
+        await asyncio.gather(*_btw_tasks, return_exceptions=True)
+        _btw_tasks.clear()
         logger.info("Status polling stopped")
 
     # Stop all queue workers
