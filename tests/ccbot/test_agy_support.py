@@ -211,6 +211,42 @@ class TestAgyTranscriptParser:
         # No truncation at parse layer
         assert long_body.strip() in parsed[0].text
 
+    def test_extracts_media_images_from_generic_tool_result(
+        self, tmp_path: Path
+    ) -> None:
+        img_file = tmp_path / "chart.jpg"
+        img_bytes = b"\xff\xd8\xff\xe0fake-jpeg-data"
+        img_file.write_bytes(img_bytes)
+        pdf_file = tmp_path / "doc.pdf"
+        pdf_file.write_bytes(b"%PDF-1.4")
+
+        entries = [
+            {
+                "step_index": 10,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "read_file", "args": {"Path": str(img_file)}}],
+            },
+            {
+                "step_index": 11,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Showing binary file of type image/png",
+                "media": [
+                    {"mime_type": "image/jpeg", "uri": img_file.as_uri()},
+                    {"mime_type": "application/pdf", "uri": pdf_file.as_uri()},
+                    {
+                        "mime_type": "image/png",
+                        "uri": (tmp_path / "missing.png").as_uri(),
+                    },
+                ],
+            },
+        ]
+        parsed, _ = AgyTranscriptParser.parse_entries(entries, pending_tools={})
+        assert [p.content_type for p in parsed] == ["tool_use", "tool_result"]
+        assert parsed[1].image_data == [("image/jpeg", img_bytes)]
+
 
 class TestAgySessionDiscovery:
     def test_lists_workspace_sessions_and_skips_internal(self, tmp_path: Path) -> None:

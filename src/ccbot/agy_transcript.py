@@ -397,6 +397,32 @@ def _extract_subagent_system_message(raw: str) -> str:
     return body.strip()
 
 
+def _extract_media_images(raw_media: Any) -> list[tuple[str, bytes]]:
+    """Load local image files referenced in an agy step's ``media`` array."""
+    if not isinstance(raw_media, list):
+        return []
+    images: list[tuple[str, bytes]] = []
+    for item in raw_media:
+        if not isinstance(item, dict):
+            continue
+        mime_type = str(item.get("mime_type") or "").strip().lower()
+        if not mime_type.startswith("image/"):
+            continue
+        uri = item.get("uri")
+        if not isinstance(uri, str) or not uri.strip():
+            continue
+        decoded = _decode_workspace_uri(uri)
+        if not decoded:
+            continue
+        try:
+            raw_bytes = Path(decoded).read_bytes()
+        except OSError:
+            continue
+        if raw_bytes:
+            images.append((mime_type, raw_bytes))
+    return images
+
+
 def _format_token_count(tokens: int) -> str:
     """Format a token count compactly (e.g. 501703 -> '501.7k')."""
     if tokens >= 1000:
@@ -610,6 +636,7 @@ class AgyTranscriptParser:
                     if isinstance(raw_content, str)
                     else ""
                 )
+                result_images = _extract_media_images(data.get("media"))
                 error_str = data.get("error")
                 is_error = str(data.get("status") or "").upper() == "ERROR" or (
                     isinstance(error_str, str) and bool(error_str.strip())
@@ -651,6 +678,7 @@ class AgyTranscriptParser:
                             content_type="tool_result",
                             tool_use_id=tool_id,
                             timestamp=entry_ts,
+                            image_data=result_images or None,
                             source_index=entry_idx,
                         )
                     )
@@ -700,19 +728,23 @@ class AgyTranscriptParser:
                             content_type="tool_result",
                             tool_use_id=tool_id,
                             timestamp=entry_ts,
+                            image_data=result_images or None,
                             source_index=entry_idx,
                         )
                     )
-                elif result_text:
+                elif result_text or result_images:
                     result.append(
                         ParsedEntry(
                             role="assistant",
                             text=TranscriptParser._format_tool_result_text(
                                 result_text, None
-                            ),
+                            )
+                            if result_text
+                            else "",
                             content_type="tool_result",
                             tool_use_id=tool_id,
                             timestamp=entry_ts,
+                            image_data=result_images or None,
                             source_index=entry_idx,
                         )
                     )
